@@ -300,3 +300,7 @@ systemctl unmask nftables; systemctl daemon-reload
 Ask chat to list, create, update or remove an IPv4 port forward. For example, “Forward WAN UDP 5000 to 192.168.10.10 on port 6000.” Each mapping selects a protocol (TCP or UDP), WAN port, LAN IP address and destination port. TCP and UDP can use the same WAN port independently. To move a mapping to another WAN port or protocol, propose its removal and replacement together.
 
 All sources reaching that WAN endpoint can connect. Give the LAN server a stable address and a return route through the gateway. TCP ports for gateway management and the website, and UDP 68 for WAN DHCP, are reserved. The read-only **Port Forwarding** page lists configured mappings. Earlier RDP mappings appear as TCP forwards to destination port 3389.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

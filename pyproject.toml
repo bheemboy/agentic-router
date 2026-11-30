@@ -3,6 +3,8 @@ name = "fwagent"
 version = "0.1.15"
 description = "Agentic Router: chat-managed routing and firewall for a two-NIC Linux gateway (nftables + dnsmasq)"
 requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
 dependencies = ["PyYAML>=6"]
 
 [project.optional-dependencies]
@@ -13,7 +15,7 @@ mcp = ["mcp>=1.2,<3"]
 fw-agent = "fwagent.cli:main"
 
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
