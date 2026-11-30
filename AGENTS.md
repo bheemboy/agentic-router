@@ -1,6 +1,6 @@
 # AGENTS.md: working rules for coding agents on Agentic Router
 
-These instructions cover Agentic Router. Keep its files outside any wiki ingestion workflow. Read HANDOVER.md for architecture, release history and open questions.
+These instructions cover Agentic Router. Keep its files outside any wiki ingestion workflow.
 
 ## What this is
 An AI-assisted firewall for a Debian two-NIC gateway. Users ask in plain English ("allow NTP to
@@ -71,9 +71,9 @@ working remotely over the WAN port.
 - Plain English, no jargon; lead with what happened and what they need to decide.
 - For a change of behaviour: agree the design with the owner first, write a short design and a
   plan under `docs/superpowers/`, then build test-first. Keep local plans out
-  of version control. Keep durable decisions in HANDOVER.md.
+  of version control.
 - Have a different agent or model review plans and code changes before relying on them.
-  Use a disposable copy for review and record findings and resolutions in HANDOVER.md.
+  Use a disposable copy for review.
 - One correction round per review, then bring what is left to the owner with a recommendation.
 - Commit only on a development branch, and only what the owner has agreed to; pushing is the
   owner's call.
@@ -223,7 +223,7 @@ working remotely over the WAN port.
    `admin.wan_status_page` opens the web port, IPv4 only. The IPv4 SSH rule never accepts a packet
    addressed to the LAN address (passwords are allowed there). Nothing is placed before the
    `established` shortcut in the input chain: a drop by port there also hits replies to the
-   gateway's own outbound connections (tried and withdrawn, see HANDOVER §18). Config rejects an empty
+   gateway's own outbound connections (tried and withdrawn). Config rejects an empty
    `tcp_ports` with WAN SSH on, and a `web_port` that is also an admin port with either setting on.
 36. **The admin settings in force are the ones `init` was confirmed with.** They travel inside the
    `init-pending` marker and become `init-confirmed` in the same atomic rename, for a first
@@ -271,5 +271,4 @@ working remotely over the WAN port.
 - Don't commit secrets. The API key lives in `/etc/fwagent/env` on the gateway only.
 
 ## Done means
-Tests pass, generated nft passes `nft -c`, the CLI `--dry-run` path works, and `HANDOVER.md`'s
-status and open-items sections are updated.
+Tests pass, generated nft passes `nft -c`, and the CLI `--dry-run` path works.
