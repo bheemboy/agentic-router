@@ -1,0 +1,22 @@
+[Unit]
+Description=Agentic Router firewall: load the rules, drop unconfirmed changes (before network and DNS start)
+DefaultDependencies=no
+After=local-fs.target nftables.service
+Before=network-pre.target dnsmasq.service shutdown.target
+Wants=network-pre.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# 1. Load the rules file directly, before any Python runs. If the next step fails for any
+#    reason (damaged file, config typo), the gateway still has its default-deny rules.
+#    Not when a switch-off is on record (off-pending): "fw-agent off" outlives a reboot.
+ExecStartPre=-/bin/sh -c 'if [ -e /var/lib/fwagent/init-confirmed ] && [ ! -e /var/lib/fwagent/off-pending ] && [ -e /etc/fwagent/fwagent.nft ]; then exec nft -f /etc/fwagent/fwagent.nft; fi'
+# 2. Undo any change that was waiting for confirmation when the gateway went down, reload the
+#    (confirmed) rules and only then switch routing on. Routing stays off if this fails.
+ExecStart=/opt/fwagent/venv/bin/fw-agent boot
+
+[Install]
+WantedBy=sysinit.target

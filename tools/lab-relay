@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Run from the fwagent checkout with a single, owner-selected task.
+set -euo pipefail
+if [[ $# != 1 || ! -s "$1" ]]; then
+  echo 'Usage: tools/lab-relay <task-file>' >&2
+  exit 2
+fi
+brief=$(cat -- "$1")
+cd "$(dirname "$0")/.."
+command -v claude >/dev/null
+command -v codex >/dev/null
+log=$(mktemp -d "${TMPDIR:-/tmp}/fwagent-relay.XXXXXXXX")
+echo "Relay transcript: $log"
+printf '%s\n' "$brief" > "$log/task"
+scope="Read AGENTS.md and HANDOVER.md. This is an two-interface firewall project. Work only in this checkout on the supplied task. Preserve existing edits. Do not deploy, contact a gateway, commit, push, or change tickets. Record target-only checks as pending."
+feedback=''
+for round in 1 2; do
+  implementation="$log/implementation-$round"
+  review="$log/review-$round"
+  printf '%s\n' "$scope" "Implement this task. Address any review feedback below. Summarize files, checks and remaining target work." "$brief" "$feedback" |
+    claude -p --tools 'Read,Glob,Grep,Edit,Write' --allowedTools 'Read,Glob,Grep,Edit,Write' > "$implementation"
+  [[ -s "$implementation" ]]
+  # Run the project suite directly so the implementer does not need shell permissions.
+  test_result=passed
+  python -m pytest -q > "$log/tests-$round" 2>&1 || test_result=failed
+  printf '%s\n' "$scope" "Review the current working tree, including new files. Task:" "$brief" "Implementation report:" "$(cat "$implementation")" "Suite: $test_result" "$(tail -30 "$log/tests-$round")" "Prior review:" "$feedback"     "Block only for an in-scope defect affecting the trial, isolation, truthful confirmation or recovery. Cite evidence. If hardware is needed, specify the measurement. End with exactly READY_FOR_TRIAL, CHANGES_REQUESTED, or OWNER_DECISION." |
+    codex exec --sandbox read-only -o "$review" -
+  cat "$review"
+  verdict=$(awk 'NF {last=$0} END {print last}' "$review")
+  case "$verdict" in
+    READY_FOR_TRIAL) [[ "$test_result" == passed ]] && exit 0; echo "Suite failed; inspect $log/tests-$round." >&2; exit 1 ;;
+    CHANGES_REQUESTED) feedback=$(cat "$review") ;;
+    OWNER_DECISION) exit 1 ;;
+    *) echo 'Review ended without a recognized decision.' >&2; exit 1 ;;
+  esac
+done
+echo "One correction round completed. Owner decision needed; see $log." >&2
+exit 1

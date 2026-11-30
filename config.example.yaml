@@ -1,0 +1,39 @@
+# Agentic Router configuration: /etc/fwagent/config.yaml
+# Set by you once. The AI can never change anything in this file.
+
+network:
+  wan_interface: eth0          # port that goes to the internet (see: ip link)
+  lan_interface: eth1          # port that goes to your LAN switch
+  lan_address: 192.168.10.1/24 # this gateway's address on the LAN
+  dhcp_range:                  # addresses handed out to devices
+    start: 192.168.10.100
+    end: 192.168.10.200
+  upstream_dns: [1.1.1.1, 9.9.9.9]
+
+admin:
+  tcp_ports: [22]              # always reachable from the LAN (SSH)
+  web_port: 8080               # status page, LAN only
+  web_user: admin
+  web_password_hash: ""        # run: fw-agent hash-password
+  # Admin access from the internet-side (WAN) port. Leave both out unless you need them.
+  # After changing either one, run: fw-agent init
+  # wan_sources: any              # SSH from the WAN port, keys only (fw-agent checks that passwords
+  #                               # are refused there). Or a list: [198.51.100.0/24]
+  # wan_status_page: true         # the view-only status page can be opened from the WAN port
+
+# Name devices so rules can target them ("allow Spotify on office-pc-1").
+# Optional fixed IP; MAC is what the firewall matches on.
+devices:
+  # - name: office-pc-1
+  #   mac: "aa:bb:cc:dd:ee:01"
+  # - name: tablet
+  #   mac: "aa:bb:cc:dd:ee:02"
+  #   ip: 192.168.10.20
+
+rollback_seconds: 60           # unconfirmed changes undo themselves after this
+log_blocked: true              # log blocked traffic (shown on the status page)
+allow_quic: false              # let web rules also use QUIC (UDP 443)
+# Changes asked for in chat are only proposals. You apply them yourself on the gateway with
+# "fw-agent approve <id>". Set this to true to let the chat assistant apply a change after you
+# say yes in the chat; it relies on the chat client really asking you first.
+chat_can_apply: false

@@ -1,0 +1,7 @@
+[Unit]
+Description=Agentic Router hourly upkeep: keep recently used addresses allowed, save them, prune old files
+
+[Service]
+Type=oneshot
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/opt/fwagent/venv/bin/fw-agent refresh

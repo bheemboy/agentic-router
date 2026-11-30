@@ -1,0 +1,18 @@
+[Unit]
+Description=Agentic Router status page (view-only; LAN, and the WAN port if switched on)
+After=network-online.target dnsmasq.service
+Wants=network-online.target
+
+[Service]
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/opt/fwagent/venv/bin/fw-agent web
+Restart=on-failure
+RestartSec=5
+# Exit code 78 = no password set yet: don't restart in a loop.
+RestartPreventExitStatus=78
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

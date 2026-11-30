@@ -1,0 +1,11 @@
+/var/log/fwagent-dns.log {
+    daily
+    rotate 3
+    compress
+    delaycompress
+    missingok
+    notifempty
+    postrotate
+        pkill -USR2 -x dnsmasq || true
+    endscript
+}

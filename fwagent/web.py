@@ -1,0 +1,505 @@
+"""View-only status page. Shows what the firewall enforces, in plain English.
+
+Nothing on this page can change anything: it answers GET only and has no forms. Changes are made
+by an agent in chat or with the CLI. It listens on the LAN port, and on the WAN port too when the
+admin sets admin.wan_status_page (each listener is tied to its own network port).
+"""
+from __future__ import annotations
+
+import base64
+import copy
+import hashlib
+import hmac
+import ipaddress
+import os
+import re
+import secrets
+import socket
+import ssl
+import threading
+import time
+from datetime import datetime
+from html import escape
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse
+
+from .engine import Engine, EngineError
+from .lan_view import render_dhcp, render_overrides, render_queries
+from .policy import PolicyError
+from .services import domain_reason
+
+ITERATIONS = 200_000
+
+
+def hash_password(pw: str) -> str:
+    salt = secrets.token_bytes(16)
+    h = hashlib.pbkdf2_hmac("sha256", pw.encode(), salt, ITERATIONS)
+    return f"pbkdf2_sha256${ITERATIONS}${salt.hex()}${h.hex()}"
+
+
+def check_password(pw: str, stored: str) -> bool:
+    try:
+        algo, iters, salt, h = stored.split("$")
+        assert algo == "pbkdf2_sha256"
+        calc = hashlib.pbkdf2_hmac("sha256", pw.encode(), bytes.fromhex(salt), int(iters))
+        return hmac.compare_digest(calc.hex(), h)
+    except Exception:
+        return False
+
+
+CSS = """
+*{box-sizing:border-box}body{margin:0;background:#F4F5F7;color:#111827;font:14px/1.5 Inter,system-ui,-apple-system,"Segoe UI",sans-serif}
+a{color:#0F766E;text-decoration:none}a:hover{text-decoration:underline}
+.mono{font-family:ui-monospace,"JetBrains Mono",Menlo,monospace}
+header{display:flex;flex-wrap:wrap;align-items:center;gap:16px;padding:14px 28px;background:#fff;border-bottom:1px solid #E5E7EB}
+.brand{font-weight:600;font-size:16px}.host{font-size:12px;color:#4B5563;background:#F3F4F6;padding:2px 8px;border-radius:6px}
+.pill{font-size:12px;font-weight:500;padding:3px 10px;border-radius:999px;white-space:nowrap}
+.ok{color:#0F5F58;background:#E6F4F1}.no{color:#9A3412;background:#FFEDD5}.warn{color:#854D0E;background:#FEF9C3}.muted-pill{color:#374151;background:#F3F4F6}
+.wrap{display:flex;flex-wrap:wrap;gap:24px;padding:24px 28px;max-width:1400px;margin:0 auto}
+nav{flex:1 1 180px;max-width:220px;display:flex;flex-direction:column;gap:4px}
+nav a{padding:10px 12px;border-radius:8px;color:#374151}nav a.on{background:#E6F4F1;color:#0F5F58;font-weight:500}
+.dns-tabs{display:flex;gap:20px;border-bottom:1px solid #D1D5DB}.dns-tabs a{padding:8px 0}.dns-tabs [aria-current]{border-bottom:3px solid #0F766E;font-weight:600}
+main{flex:999 1 560px;min-width:0;display:flex;flex-direction:column;gap:20px}
+.card{background:#fff;border:1px solid #E5E7EB;border-radius:12px;padding:6px 20px 12px}
+.card h2{margin:0;font-size:16px;font-weight:600}.head{display:flex;align-items:center;justify-content:space-between;padding:12px 0}
+.row{display:flex;align-items:center;gap:14px;padding:12px 0;border-top:1px solid #F0F1F3}
+.grow{flex:1;min-width:0}.sub{font-size:13px;color:#4B5563}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px}
+.tile{background:#fff;border:1px solid #E5E7EB;border-radius:12px;padding:14px 16px}.tile b{display:block;font-size:24px;font-weight:600}
+.cols{display:flex;flex-wrap:wrap;gap:20px;align-items:flex-start}.c3{flex:3 1 420px;min-width:0}.c2{flex:2 1 300px;min-width:0;display:flex;flex-direction:column;gap:20px}
+button{font:inherit;cursor:pointer;background:#fff;border:1px solid #D1D5DB;border-radius:8px;padding:6px 12px;min-height:36px}
+.note{margin-top:6px;padding:12px 14px;border-radius:10px;background:#F9FAFB;font-size:13px;color:#374151}
+table{width:100%;border-collapse:collapse;font-size:13px}th{text-align:left;font-weight:500;color:#4B5563}
+td,th{padding:9px 12px 9px 0;border-top:1px solid #F0F1F3}
+pre{margin:0;padding:12px;border-radius:8px;background:#111827;color:#E5E7EB;font-size:12px;overflow-x:auto}
+.banner{padding:12px 16px;border-radius:10px;background:#FEF9C3;color:#854D0E}
+"""
+
+SHIELD = '<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#0F766E" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/><path d="M9 12l2 2 4-4"/></svg>'
+
+
+def _fmt_bytes(n: int) -> str:
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return str(n)
+
+
+def _when(iso: str | None) -> str:
+    """Format a stored timestamp. Never returns the stored text itself (it is untrusted)."""
+    if not iso:
+        return ""
+    try:
+        dt = datetime.fromisoformat(str(iso)).astimezone()
+        return escape(dt.strftime("%d %b %H:%M"))
+    except (ValueError, TypeError, OverflowError):
+        return "unknown time"
+
+
+def page(title: str, active: str, body: str, refresh: bool = False, script: str = "") -> str:
+    """`script` is trusted code written in this file only; it runs under a per-response nonce."""
+    nav = "".join(
+        f'<a href="{href}" class="{"on" if key == active else ""}">{label}</a>'
+        for key, href, label in (
+            ("overview", "/", "Overview"), ("blocked", "/blocked", "Blocked activity"),
+            ("forwards", "/port-forwarding", "Port Forwarding"), ("dhcp", "/dhcp", "DHCP"), ("dns", "/dns", "DNS"), ("history", "/history", "Change history"), ("raw", "/raw", "Raw rules"),
+        )
+    )
+    meta = '<meta http-equiv="refresh" content="30">' if refresh else ""
+    host = escape(os.uname().nodename)
+    js = f'<script nonce="{NONCE_MARK}">{script}</script>' if script else ""
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+{meta}<title>{escape(title)} · Agentic Router · {host}</title><style>{CSS}</style></head><body>
+<header>{SHIELD}<span class="brand">Agentic Router</span><span class="host mono">{host}</span><span style="flex:1"></span></header>
+<div class="wrap"><nav aria-label="Sections">{nav}
+</nav>
+<main>{body}</main></div>{js}</body></html>"""
+
+
+NONCE_MARK = "@@FWAGENT-NONCE@@"
+RED = 'style="background:#FEE2E2;color:#991B1B"'
+
+
+def render_overview(st: dict) -> str:
+    wan, lan = st["wan"], st["lan"]
+    pending = ""
+    if st.get("off_unfinished"):
+        pending += f'<div class="banner" {RED}><b>Switch-off not finished.</b> Routing is stopped, but the firewall rules may still be loaded on this machine. Run <span class="mono">fw-agent off</span> on the gateway again.</div>'
+    elif not st.get("activated", True):
+        pending += f'<div class="banner" {RED}><b>The firewall is off.</b> Nothing is being blocked or routed by Agentic Router. Switch it on from the gateway with <span class="mono">fw-agent init</span>.</div>'
+    elif not st.get("table_loaded", True):
+        pending += f'<div class="banner" {RED}><b>The firewall rules are not loaded right now.</b> Something removed them from the running system. They are reloaded automatically within seconds; if this message stays, run <span class="mono">fw-agent init</span> on the gateway.</div>'
+    if st["pending"]:
+        p = st["pending"]
+        pending += (f'<div class="banner">Change "{escape(str(p.get("summary", "")))}" is applied and waiting for its lockout test. '
+                    f'It will be undone automatically at {_when(p.get("confirm_by"))} unless '
+                    f'<span class="mono">fw-agent confirm {escape(str(p["id"]))}</span> succeeds first.</div>')
+    wa = st.get("wan_admin") or {}
+    if wa.get("ssh_problem"):
+        pending += f'<div class="banner" {RED}><b>SSH from the WAN side is open, but it is not key-only.</b> {escape(str(wa["ssh_problem"]))}. Fix the SSH server settings on the gateway.</div>'
+    if wa.get("config_differs"):
+        pending += '<div class="banner">config.yaml has different admin settings that are not in force yet. Run <span class="mono">fw-agent init</span> on the gateway to switch to them.</div>'
+    wan_parts = ([f"SSH with a key from {wa['ssh_sources']}"] if wa.get("ssh_sources") else []) + (["this status page"] if wa.get("status_page") else [])
+    wan_note = f' <b>Admin access from the WAN side:</b> {escape("; ".join(wan_parts))}.' if wan_parts else ""
+    for e in st.get("needs_repair", []):
+        pending += f'<div class="banner" style="background:#FEE2E2;color:#991B1B">Undoing "{escape(e["summary"])}" did not fully reach the running firewall. The rules on disk are correct; run <span class="mono">fw-agent repair</span> on the gateway. New changes are blocked until then.</div>'
+    for prop in st.get("proposals", []):
+        pending += f'<div class="banner">Waiting for approval: "{escape(prop["summary"])}" (from {escape(prop.get("via", "?"))}). <a href="/proposal/{escape(prop["id"])}">View</a></div>'
+    rules = ""
+    for r in st["rules"]:
+        badge = '<span class="pill ok">Allowed</span>' if r["enabled"] else '<span class="pill muted-pill">Paused</span>'
+        dc, ips = r["domain_count"], r["learned_ips"]
+        extra = f' · {dc} domain{"s" if dc != 1 else ""} · {ips} IP{"s" if ips != 1 else ""} learned' if dc else ""
+        rules += f"""<div class="row"><div class="grow"><div style="font-weight:500">{escape(r["title"])}</div>
+<div class="sub">{escape(r["plain"].split(": ", 1)[-1])}{extra}</div></div>{badge}<a href="/rule/{escape(r["id"])}">Details</a></div>"""
+    rules += """<div class="row"><div class="grow"><div style="font-weight:500">Everything else</div>
+<div class="sub">Including outside DNS servers, encrypted DNS (DoH/DoT) and QUIC</div></div><span class="pill no">Blocked</span><a href="/blocked">Activity</a></div>"""
+    changes = ""
+    for c in st["recent_changes"][:5]:
+        status = {"confirmed": "", "pending_confirm": " · waiting for confirmation", "rolled_back": " · rolled back"}.get(c["status"], "")
+        changes += f"""<div class="row"><div class="grow"><div>"{escape(c.get("command") or c["summary"])}"</div>
+<div class="sub">{_when(c["time"])} · {escape(c.get("approved_by", ""))} · via {escape(c["via"])}{status}</div></div></div>"""
+    blocks = "".join(
+        f'<div class="row" style="font-size:13px"><div class="grow"><div class="mono">{escape(b["destination"])}</div><div class="sub">{escape(b["device"])}</div></div><b>{b["count"]}</b></div>'
+        for b in st["recent_blocks"][:5]
+    ) or '<div class="row sub">Nothing blocked in the last hour.</div>'
+    return f"""{pending}
+<section class="card" style="padding:16px 20px;display:flex;flex-wrap:wrap;gap:16px;align-items:center">
+<div class="grow"><div class="sub">INTERNET · WAN</div><b>{escape(wan["name"])} · {escape(wan["state"])}</b><div class="sub mono">{escape(" ".join(wan["addresses"]) or "no address")}</div></div>
+<div class="grow" style="padding:12px 14px;border-radius:10px;background:#F0FDFA;border:1px solid #99F6E4"><div class="sub" style="color:#0F5F58">THIS GATEWAY</div><b style="color:#134E4A">{"Default: block everything" if st.get("activated", True) and st.get("table_loaded", True) else "Not protecting right now"}</b><div class="sub" style="color:#0F5F58">Only the rules below are let through</div></div>
+<div class="grow"><div class="sub">LOCAL NETWORK · LAN</div><b>{escape(lan["name"])} · {st["devices_seen"]} devices</b><div class="sub mono">{escape(st["lan_address"])}</div></div>
+</section>
+<div class="tiles">
+<div class="tile"><span class="sub">Allow rules</span><b>{len(st["rules"])}</b></div>
+<div class="tile"><span class="sub">Blocked since last rule change</span><b>{st["blocked_packets"]:,}</b></div>
+<div class="tile"><span class="sub">IPs learned from DNS</span><b>{sum(r["learned_ips"] for r in st["rules"])}</b></div>
+<div class="tile"><span class="sub">Last change</span><b style="font-size:18px">{_when(st["recent_changes"][0]["time"]) if st["recent_changes"] else "None yet"}</b></div>
+</div>
+<div class="cols">
+<section class="card c3"><div class="head"><h2>What's allowed</h2></div>{rules}
+<div class="note"><b>Always on, the AI can't change these:</b> admin access from the LAN, DNS and DHCP for LAN devices, the gateway's own updates and time sync.{wan_note}</div></section>
+<div class="c2">
+<section class="card"><div class="head"><h2>Recent changes</h2><a href="/history">History</a></div>{changes or '<div class="row sub">No changes yet.</div>'}</section>
+<section class="card"><div class="head"><h2>Most blocked, last hour</h2><a href="/blocked">All activity</a></div>{blocks}
+</section>
+</div></div>"""
+
+
+def render_rule(st: dict, rule_id: str, raw_rules: str) -> str | None:
+    r = next((x for x in st["rules"] if x["id"] == rule_id), None)
+    if not r:
+        return None
+    rows = "".join(
+        f'<tr><td class="mono">{escape(d)}</td><td>{escape(domain_reason(d) or "Added by you")}</td></tr>' for d in r["domains"]
+    )
+    dom_table = f'<section class="card"><div class="head"><h2>Domains in this rule</h2><span class="sub">{r["learned_ips"]} IPs learned · subdomains included</span></div><div style="overflow-x:auto"><table><tr><th>Domain</th><th>Why it\'s needed</th></tr>{rows}</table></div></section>' if rows else ""
+    nets = f'<section class="card" style="padding:16px 20px"><h2>Addresses</h2><div class="mono">{escape(", ".join(r["cidrs"]))}</div></section>' if r["cidrs"] else ""
+    mine = "\n".join(l for l in raw_rules.splitlines() if f"fwagent:{rule_id}\"" in l or f"r_{rule_id.replace('-', '_')}_" in l)
+    return f"""<a href="/">← Back to overview</a>
+<div><h1 style="margin:0;font-size:24px;font-weight:600">{escape(r["title"])}</h1>
+<div class="sub">Added {_when(r["created_at"])}{(' from "' + escape(r["source"]) + '"') if r["source"] else ""}</div></div>
+<section class="card" style="padding:16px 20px"><h2 style="margin-bottom:8px">In plain English</h2><p style="margin:0">{escape(r["plain"])}</p></section>
+<div class="cols"><div class="c3" style="display:flex;flex-direction:column;gap:20px">{dom_table}{nets}</div>
+<div class="c2"><section class="card" style="padding:16px 20px"><h2>Applies to</h2><p>{escape(", ".join(r["devices"]) or "All LAN devices")}</p>
+<h2>Traffic allowed since last rule change</h2><p style="font-size:22px;font-weight:600;margin:4px 0">{_fmt_bytes(r["bytes"])}</p></section>
+<section class="card" style="padding:16px 20px"><h2 style="margin-bottom:10px">Raw rules</h2><pre>{escape(mine or "(not active)")}</pre></section></div></div>"""
+
+
+def render_proposal(prop: dict, is_open: bool) -> str:
+    # Warnings come first, so nothing in the change can push them out of sight.
+    warns = "".join(f'<div class="banner" {RED}><b>Warning:</b> {escape(str(w))}</div>' for w in prop.get("warnings", []))
+    diff = "".join(f'<div class="row mono" style="font-size:13px;white-space:pre-wrap">{escape(str(d))}</div>' for d in prop.get("diff", []))
+    if is_open:
+        actions = (f'<p class="sub">This page only shows the change. To apply it, approve it in your chat with the agent, '
+                   f'or run <span class="mono">fw-agent approve {escape(str(prop["id"]))}</span> on the gateway.</p>')
+    else:
+        actions = '<p class="sub">This proposal is no longer waiting: it was applied, discarded, has expired, or the rules changed since it was made.</p>'
+    asked = f'<p>Request: "{escape(str(prop["command"]))}"</p>' if prop.get("command") else ""
+    return f"""<a href="/">← Back to overview</a>
+<section class="card" style="padding:16px 20px"><h2>Proposed change: {escape(str(prop.get("summary", "")))}</h2>
+<p class="sub">From {escape(str(prop.get("via", "?")))} · {_when(prop.get("created_at"))}</p>{asked}
+{warns}{diff}{actions}</section>"""
+
+
+class StatusServer(ThreadingHTTPServer):
+    """One listener of the status page. `engine` is this server's own copy for reading, so a page
+    view can never change the settings the recovery loop works with. With `device`, the socket is
+    tied to that network port and never answers on another one. `wan` marks the WAN-side listener."""
+    daemon_threads = True
+
+    def __init__(self, address: tuple[str, int], engine: Engine, device: str | None = None, wan: bool = False,
+                 tls: ssl.SSLContext | None = None):
+        self.engine, self.device, self.wan, self.port, self.tls = engine, device, wan, address[1], tls
+        self.scheme = "https" if tls else "http"
+        super().__init__(address, Handler)
+
+    def get_request(self):
+        conn, addr = super().get_request()
+        if self.tls:
+            # HTTPS only. The handshake happens on first read, in the request's own thread and
+            # under its idle timeout, so a client that connects and says nothing can't hold up
+            # everyone else. Plain HTTP sent to this port fails the handshake and gets nothing.
+            conn = self.tls.wrap_socket(conn, server_side=True, do_handshake_on_connect=False)
+        return conn, addr
+
+    def handle_error(self, request, client_address) -> None:
+        pass  # a failed handshake or a dropped connection is not worth a traceback in the journal
+
+    def server_bind(self) -> None:
+        if self.device:
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, self.device.encode())
+        super().server_bind()
+
+
+def make_server(engine: Engine, host: str, port: int, device: str | None = None, wan: bool = False,
+                tls: ssl.SSLContext | None = None) -> StatusServer:
+    return StatusServer((host, port), copy.copy(engine), device, wan, tls)
+
+
+def tls_context(cert, key) -> ssl.SSLContext:
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(cert, key)
+    return ctx
+
+
+def listeners(config) -> list[tuple[str, str, bool]]:
+    """(address, network port, is the WAN side) for each listener the config asks for."""
+    out = [(config.lan_ip, config.lan_if, False)]
+    if config.wan_status_page:
+        out.append(("0.0.0.0", config.wan_if, True))
+    return out
+
+
+def host_allowed(hosts: list[str], here: str, port: int, scheme: str) -> bool:
+    """Exactly one Host header, naming the address the request arrived at. The port may be left
+    out only when it is the scheme's default one, as browsers do."""
+    default_port = {"http": 80, "https": 443}.get(scheme)
+    allowed = {f"{here}:{port}"} | ({here} if port == default_port else set())
+    return len(hosts) == 1 and hosts[0] in allowed
+
+
+VIEW_ONLY = "This page is view-only. Changes are made with fw-agent on the gateway."
+
+
+class Handler(BaseHTTPRequestHandler):
+    timeout = 15  # seconds a connection may stay idle
+    _failures: dict[str, list[float]] = {}
+    _failures_lock = threading.Lock()
+    MAX_FAILURES, FAILURE_WINDOW = 10, 300
+
+    def log_message(self, fmt, *args):  # keep the journal quiet
+        pass
+
+    @property
+    def engine(self) -> Engine:
+        return self.server.engine
+
+    def __getattr__(self, name: str):
+        # The page is view-only: every method except GET (POST, PUT, DELETE, HEAD, anything made
+        # up) gets the same refusal, without touching the engine.
+        if name.startswith("do_"):
+            return self._view_only
+        raise AttributeError(name)
+
+    def _view_only(self) -> None:
+        data = b"" if self.command == "HEAD" else VIEW_ONLY.encode()
+        self.send_response(405)
+        self.send_header("Allow", "GET")
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(VIEW_ONLY.encode())) if self.command == "HEAD" else str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _wan_ok(self) -> bool:
+        """The WAN-side listener serves only while the firewall is protecting it: the gateway is
+        switched on, its rules are loaded, and the settings in force allow the page on this port."""
+        if not self.server.wan:
+            return True
+        try:
+            eng, was = self.engine, self.engine._confirmed_admin()
+            ok = bool(was and was.get("wan_status_page") is True and was.get("web_port") == self.server.port
+                      and (self.server.device is None or was.get("wan_if") == self.server.device)
+                      and eng._table_state() is True)
+        except Exception:
+            ok = False
+        if not ok:
+            self._plain(503, "The status page is not available from this side right now.")
+        return ok
+
+    # ---- request checks
+    def _host_ok(self) -> bool:
+        """Only answer requests addressed to the very address they arrived at. This stops a web
+        page on another site from reaching the status page through a DNS trick."""
+        here, port = self.connection.getsockname()[0], self.server.port
+        if host_allowed(self.headers.get_all("Host") or [], here, port, self.server.scheme):
+            return True
+        self._plain(421, f"Open the status page by its address: {self.server.scheme}://{here}:{port}/")
+        return False
+
+    def _too_many_failures(self) -> bool:
+        now = time.time()
+        with self._failures_lock:
+            recent = [t for t in self._failures.get(self.client_address[0], []) if now - t < self.FAILURE_WINDOW]
+            self._failures[self.client_address[0]] = recent
+            return len(recent) >= self.MAX_FAILURES
+
+    def _auth(self) -> bool:
+        if self._too_many_failures():
+            self._plain(429, "Too many wrong passwords. Wait five minutes and try again.")
+            return False
+        try:
+            # Always the login settings as they are in config.yaml NOW, so a rotated password
+            # stops working at once. If they can't be read, refuse.
+            web_user, web_hash = self.engine.credentials()
+        except Exception as e:
+            self._plain(503, f"The status page is locked because its settings can't be read: {e}")
+            return False
+        hdr = self.headers.get("Authorization", "")
+        if hdr.startswith("Basic "):
+            try:
+                user, _, pw = base64.b64decode(hdr[6:]).decode().partition(":")
+                if hmac.compare_digest(user.encode(), web_user.encode()) and check_password(pw, web_hash):
+                    self.user = user
+                    return True
+            except Exception:
+                pass
+            with self._failures_lock:
+                self._failures.setdefault(self.client_address[0], []).append(time.time())
+        self.send_response(401)
+        self.send_header("WWW-Authenticate", 'Basic realm="Gateway firewall"')
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+        return False
+
+    # ---- responses
+    def _plain(self, code: int, text: str) -> None:
+        data = text.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _send(self, html: str, code: int = 200) -> None:
+        nonce = secrets.token_urlsafe(16)
+        data = html.replace(NONCE_MARK, nonce).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "same-origin")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Security-Policy",
+                         f"default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-{nonce}'; "
+                         "form-action 'none'; base-uri 'none'; frame-ancestors 'none'")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _error(self, e: Exception, code: int) -> None:
+        self._send(page("Problem", "", f'<div class="banner" {RED}>{escape(str(e))}</div><p><a href="/">Back to overview</a></p>'), code)
+
+    # ---- pages
+    def do_GET(self):
+        try:
+            if self._wan_ok() and self._host_ok() and self._auth():
+                self._get(urlparse(self.path).path)
+        except (EngineError, PolicyError) as e:
+            self._error(e, 409)
+        except (BrokenPipeError, ConnectionError, TimeoutError):
+            pass
+        except Exception as e:  # never a traceback or a dropped connection
+            self._error(RuntimeError(f"Unexpected problem ({type(e).__name__}). See `fw-agent status` on the gateway."), 500)
+
+    def _get(self, path: str) -> None:
+        eng = self.engine
+        if path == "/":
+            return self._send(page("Overview", "overview", render_overview(eng.status()), refresh=True))
+        if m := re.fullmatch(r"/rule/([a-z0-9\-]{1,41})", path):
+            raw = eng.sys.run(["nft", "list", "table", "inet", "fwagent"], check=False, mutating=False)
+            body = render_rule(eng.status(), m.group(1), raw)
+            return self._send(page("Rule", "overview", body) if body else page("Not found", "", "<p>No such rule.</p>"), 200 if body else 404)
+        if path in ("/port-forwarding", "/rdp"):
+            forwards = eng.policy().port_forwards
+            rows = "".join(f"<tr><td>{proto.upper()}</td><td>{port}</td><td>{escape(target.ip)}</td>"
+                           f"<td>{target.destination_port}</td></tr>"
+                           for (proto, port), target in sorted(forwards.items()))
+            body = ('<section class="card"><div class="head"><h2>Port Forwarding</h2></div>'
+                    '<p>Configured forwards from any source reaching the WAN interface.</p>'
+                    '<table><tr><th>Protocol</th><th>WAN port</th><th>LAN IP</th><th>Destination port</th></tr>'
+                    + rows + '</table>' + ('' if rows else '<p>No port forwards configured.</p>') + '</section>')
+            return self._send(page("Port Forwarding", "forwards", body))
+        if path in ("/dhcp", "/lan"):
+            body = render_dhcp(eng.config.dnsmasq_path, eng.lease_file, eng.config.lan_network, eng.config.dhcp_range)
+            return self._send(page("DHCP", "dhcp", body))
+        if m := re.fullmatch(r"/dns(?:/lookup/([A-Za-z0-9.-]{1,253}))?", path):
+            body = render_overrides(eng.config.dnsmasq_path, eng.config.lan_ip, m[1])
+            return self._send(page("Host Overrides", "dns", body))
+        if m := re.fullmatch(r"(?:/dns/queries|/lan)(?:/([0-9a-fA-F:.]{2,45})(?:/(reverse)|/lookup/([A-Za-z0-9.-]{1,253}))?)?", path):
+            addr, reverse, name = m.groups()
+            if addr:
+                try:
+                    ipaddress.ip_address(addr)
+                except ValueError:
+                    return self._plain(404, "Invalid client address")
+            body = render_queries(eng.config.dnsmasq_path, eng.lease_file, eng.dns_log, eng.config.lan_ip,
+                                  selected=addr, hostname=name, reverse=bool(reverse))
+            return self._send(page("Recent Queries", "dns", body))
+        if path == "/blocked":
+            blocks = eng.recent_blocks(since="-24h", top=50)
+            rows = "".join(f'<tr><td>{escape(b["device"])}</td><td class="mono">{escape(b["destination"])}</td><td>{b["count"]}</td></tr>' for b in blocks)
+            return self._send(page("Blocked", "blocked", f'<section class="card"><div class="head"><h2>Blocked, last 24 hours</h2></div><table><tr><th>Device</th><th>Tried to reach</th><th>Times</th></tr>{rows}</table></section>'))
+        if path == "/history":
+            rows = ""
+            for e in list(reversed(eng.store.history()))[:200]:
+                diff = "<br>".join(escape(str(d)) for d in e.get("diff", []))
+                rows += (f'<tr><td>{_when(e.get("time"))}</td><td>"{escape(str(e.get("command") or e.get("summary", "")))}"'
+                         f'<div class="sub" style="white-space:pre-wrap">{diff}</div></td>'
+                         f'<td>{escape(str(e["status"]).replace("_", " "))}</td><td>{escape(str(e.get("via", "")))}</td></tr>')
+            return self._send(page("History", "history", f'<section class="card"><div class="head"><h2>Change history</h2></div><table><tr><th>When</th><th>Change</th><th>Status</th><th>Via</th></tr>{rows}</table></section>'))
+        if path == "/raw":
+            raw = eng.sys.run(["nft", "list", "table", "inet", "fwagent"], check=False, mutating=False)
+            return self._send(page("Raw rules", "raw", f'<section class="card" style="padding:16px 20px"><h2 style="margin-bottom:10px">Active nftables rules</h2><pre>{escape(raw or "(table not loaded)")}</pre></section>'))
+        if m := re.fullmatch(r"/proposal/([a-f0-9]{8,32})", path):
+            try:
+                prop = eng.store.load_proposal(m.group(1))
+            except PolicyError:
+                return self._send(page("Not found", "", "<p>No such proposal.</p>"), 404)
+            is_open = any(p["id"] == prop["id"] for p in eng.open_proposals())
+            return self._send(page("Proposed change", "overview", render_proposal(prop, is_open)))
+        self._send(page("Not found", "", "<p>Not found.</p>"), 404)
+
+
+def _recovery_loop(engine: Engine, every: int = 10) -> None:
+    """Undo unconfirmed changes past their deadline in case a watchdog died, and reload the
+    rules if something removed them."""
+    while True:
+        time.sleep(every)
+        try:
+            engine.recover_expired()
+        except Exception:
+            pass
+
+
+def serve(engine: Engine) -> None:
+    if not engine.config.web_password_hash:
+        raise RuntimeError("set admin.web_password_hash in config.yaml first (run: fw-agent hash-password)")
+    cfg = engine.config
+    Handler._failures = {}
+    # Each listener is tied to its own network port (not for dry runs and the test doubles, whose
+    # port names don't exist on the machine they run on).
+    tied = engine.sys.ties_ports and not engine.sys.dry_run
+    # A real gateway serves HTTPS only, with its own certificate (made on first start).
+    tls = tls_context(*engine.ensure_certificate()) if engine.page_scheme() == "https" else None
+    servers = [make_server(engine, host, cfg.web_port, device=device if tied else None, wan=wan, tls=tls)
+               for host, device, wan in listeners(cfg)]
+    threading.Thread(target=_recovery_loop, args=(engine,), daemon=True).start()
+    where = f"LAN, and the WAN port {cfg.wan_if}" if len(servers) > 1 else "LAN only"
+    print(f"Status page on {engine.page_scheme()}://{cfg.lan_ip}:{cfg.web_port}/ ({where}); view-only", flush=True)
+    if tls:
+        print(f"Certificate fingerprint (SHA-256): {engine.certificate_fingerprint()}", flush=True)
+    for extra in servers[1:]:
+        threading.Thread(target=extra.serve_forever, daemon=True).start()
+    servers[0].serve_forever()
