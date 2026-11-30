@@ -1,11 +1,20 @@
-# AGENTS.md: working rules for coding agents on Agentic Router
+# CLAUDE.md: working rules for Claude on Agentic Router
 
 These instructions cover Agentic Router. Keep its files outside any wiki ingestion workflow.
+README.md is the user guide (install, WAN admin access, daily use, limits); this file is for
+whoever changes the code. The project is public at github.com/bheemboy/agentic-router (MIT).
 
 ## What this is
 An AI-assisted firewall for a Debian two-NIC gateway. Users ask in plain English ("allow NTP to
 ntp.global.net"). An LLM turns that into a *structured policy change*, deterministic code validates
 it and compiles it to nftables + dnsmasq, and it's applied with auto-rollback after the user approves.
+
+There are two ways in, and both end in the same engine:
+- **Command line:** `fw-agent "..."` -> `nl.translate` (Anthropic API, forced tool call) -> proposal.
+- **Chat:** an assistant connects over SSH to `fw-agent mcp` and calls the MCP tools itself.
+
+Besides outbound allow rules, the policy holds DHCP reservations, local DNS names and WAN port
+forwards. The status page (`web.py`, `lan_view.py`) only shows things; it changes nothing.
 
 ## Layout
 ```
@@ -19,10 +28,33 @@ fwagent/
   cli.py          `fw-agent` entry point
   mcp_server.py   MCP stdio server (chat path; the connected assistant translates the request)
   web.py          view-only status page: LAN, optionally WAN (stdlib http.server, basic auth)
+  lan_view.py     read-only DHCP lease and DNS diagnostics for the status page and chat
 deploy/           systemd units (boot, web, hourly refresh), CLI wrapper, logrotate
 install.sh        Debian/Ubuntu installer
 tests/            pytest suite (no root needed; uses System(dry_run=True))
+  test_fwagent.py             core propose/apply/confirm flow, compiler output, `nft -c`
+  test_review_fixes.py        regression tests for the numbered rules below (largest file)
+  test_wan_admin.py           WAN admin access, lockout test, status-page listeners, HTTPS
+  test_chat_lan.py            reservations and local DNS through the chat tools
+  test_lan_view.py            lease and DNS diagnostics
+  test_general_forwarding.py  TCP/UDP port forwards
+  test_rdp.py                 older RDP forwards still load and show as TCP forwards
+config.example.yaml  starting point for /etc/fwagent/config.yaml
 ```
+`engine.py` is by far the largest module (about 1,800 lines) and holds nearly all the safety logic.
+
+## Command-line and chat surface
+`fw-agent` subcommands (`cli.py`): `do` (plain-English change; also the default when given a
+sentence), `status`, `rules`, `history`, `proposals`, `approve`, `discard`, `undo`, `repair`,
+`confirm`, `init`, `off`, `show-config`, `hash-password`, `web`, `mcp`; and for the system only:
+`boot`, `refresh`, `_watchdog`.
+
+MCP tools (`mcp_server.py`): `get_status`, `get_lan_inventory`, `check_lan_hostname`,
+`list_services`, `propose_change`, `propose_undo`, `check_proposal`, `get_history`, and
+`apply_change` only when `chat_can_apply` is true. There is no confirm tool (rule 4a).
+
+State markers in `state_dir`, named throughout the rules below: `init-pending`, `init-confirmed`,
+`off-pending`, `active-paths.json`, `learned.json`, `.lock`.
 
 ## Commands
 ```
@@ -74,6 +106,7 @@ working remotely over the WAN port.
   of version control.
 - Have a different agent or model review plans and code changes before relying on them.
   Use a disposable copy for review.
+- When a review or an owner decision adds a lasting rule, add it to the invariants in this file.
 - One correction round per review, then bring what is left to the owner with a recommendation.
 - Commit only on a development branch, and only what the owner has agreed to; pushing is the
   owner's call.
@@ -82,6 +115,7 @@ working remotely over the WAN port.
 1. **The LLM never produces firewall syntax.** It may only emit typed operations: `add_rule`, `remove_rule`,
    `set_enabled`, `replace_all`, `set_reservation`, `remove_reservation`, `set_dns`, `remove_dns`.
    General forwarding uses typed `set_port_forward` and `remove_port_forward` operations keyed by protocol and WAN port.
+   (`set_rdp_forward` / `remove_rdp_forward` are accepted only as the older spelling of a TCP forward.)
    The LAN operations manage local IPv4 records through the same approval and recovery path. `Rule.from_dict` rejects unknown fields. Keep it that way. If you add
    rule capabilities, add typed fields plus validation, never a free-form/raw field.
 2. **Protected rules are hard-coded in `compiler.py`** (LAN admin ports + web port, DNS, DHCP,
@@ -116,6 +150,8 @@ working remotely over the WAN port.
 4h. **`init` never removes `init-confirmed`.** Re-init on an activated gateway reloads. All checks run
    under the lock before any marker changes.
 4i. **IPv4 and IPv6 destinations compile separately**; a /0 becomes `meta nfproto ipvX`, never "no match".
+4j. **Undo refuses to overwrite later changes** to the same rules (`Engine.undo_conflicts`) unless
+   forced from the CLI. Undo is `fw-agent undo` or the agent's `propose_undo`; the status page has none.
 4k. **Policy changes need a confirmed first activation.** `apply()` refuses while `init-pending` exists
    or before `init-confirmed` exists (except in the dry-run sandbox). `repair()` does nothing when
    there is nothing to repair. Nothing but `init` may switch a fresh gateway on.
@@ -125,8 +161,6 @@ working remotely over the WAN port.
 4m. **Approval text is complete.** `describe_diff` lists every destination, port and device added or
    removed (`describe_rule(full=True)`, `_rule_changes`). Short forms are for the overview only.
 4n. **Config permissions are strict types** (`config._bool`): a quoted "false" is an error, not true.
-4j. **Undo refuses to overwrite later changes** to the same rules (`Engine.undo_conflicts`) unless
-   forced from the CLI. Undo is `fw-agent undo` or the agent's `propose_undo`; the status page has none.
 5. **Validation runs on the whole resulting policy**, not just the new op.
 6. Anything rendered in `web.py` is HTML-escaped. The status page answers GET only (every other
    method gets 405) and has no forms: nothing on it changes state, and viewing it changes nothing.
