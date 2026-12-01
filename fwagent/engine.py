@@ -581,6 +581,61 @@ class Engine:
             out["ssh_problem"] = self._wan_ssh_password_problem(was)
         return out
 
+    def page_state(self) -> str:
+        """One word for the status page banner: "protecting", "off" or "attention". Read-only and
+        cheap: never runs sshd or builds the full status. Any error means "attention"."""
+        try:
+            if self.off_unfinished() or not self.is_activated():
+                return "off"
+            if self._table_state() is not True or self.needs_repair():
+                return "attention"
+            return "protecting"
+        except Exception:
+            return "attention"
+
+    def settings_view(self) -> dict:
+        """The settings the status page shows. Read-only; holds no secrets or file locations."""
+        c = self.config
+        record = self._confirmed_admin()
+        now = self._admin_settings()
+        chosen = record if record is not None else now
+        sources = chosen.get("wan_sources")
+        admin = {
+            "wan_if": chosen.get("wan_if"), "lan_if": chosen.get("lan_if"),
+            "lan_address": chosen.get("lan_address"),
+            "admin_tcp_ports": list(chosen.get("admin_tcp_ports") or []),
+            "web_port": chosen.get("web_port"),
+            "wan_sources_plain": "" if sources is None
+            else replace(c, wan_sources=list(sources)).wan_sources_plain,
+            "wan_status_page": bool(chosen.get("wan_status_page")),
+        }
+        activated = self.is_activated()
+        why_not = None if record is not None else ("no_record" if activated else "off")
+        built = None
+        if activated:
+            try:
+                paths = self._confirmed_paths() or {}
+                nft_file = Path(paths.get("nft", c.nft_path))
+                dns_file = Path(paths.get("dnsmasq", c.dnsmasq_path))
+                pol = self.policy()
+                built = (nft_file.read_text() == compile_nft(pol, c)
+                         and dns_file.read_text() == compile_dnsmasq(pol, c))
+            except Exception:
+                built = None
+        return {
+            "admin": admin,
+            "admin_in_force": record is not None,
+            "admin_why_not": why_not,
+            "admin_differs": record is not None and record != now,
+            "dhcp_range": c.dhcp_range,
+            "upstream_dns": list(c.upstream_dns),
+            "devices": [{"name": d.name, "mac": d.mac, "ip": d.ip}
+                        for d in sorted(c.devices.values(), key=lambda d: d.name)],
+            "allow_quic": c.allow_quic, "log_blocked": c.log_blocked,
+            "chat_can_apply": c.chat_can_apply, "rollback_seconds": c.rollback_seconds,
+            "built_matches": built,
+        }
+
     def policy(self) -> Policy:
         return self.store.load_policy()
 
@@ -1671,6 +1726,8 @@ class Engine:
             "devices_seen": len(leases),
             "rules": rules,
             "port_forwards": pol.forwarding_records(),
+            "reservation_count": len(pol.reservations),
+            "dns_name_count": len(pol.dns_records),
             "rdp_forwards": [{"wan_port": p, "ip": ip} for p, ip in sorted(pol.rdp_forwards.items())],
             "blocked_packets": counters.get("blocked", (0, 0))[0],
             "recent_changes": list(reversed(hist))[:10],

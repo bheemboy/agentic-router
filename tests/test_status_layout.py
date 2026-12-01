@@ -1,0 +1,68 @@
+import json
+from test_review_fixes import live_engine, apply_ok, NTP
+
+
+def test_page_state_follows_the_gateway(tmp_path):
+    eng = live_engine(tmp_path, activated=False)
+    assert eng.page_state() == "off"
+    (eng.store.dir / "init-confirmed").write_text("x")
+    assert eng.page_state() == "attention"            # activated, table not loaded
+    apply_ok(eng, [NTP])
+    assert eng.page_state() == "protecting"
+    eng._table_state = lambda: None                   # the query failed
+    assert eng.page_state() == "attention"
+    del eng._table_state
+    (eng.store.dir / "off-pending").write_text("x")
+    assert eng.page_state() == "off"
+
+
+def test_page_state_never_says_protecting_on_an_error(tmp_path):
+    eng = live_engine(tmp_path)
+    apply_ok(eng, [NTP])
+    eng.needs_repair = lambda: [{"id": "a"}]
+    assert eng.page_state() == "attention"
+    eng.needs_repair = lambda: 1 / 0
+    assert eng.page_state() == "attention"
+
+
+def test_settings_view_uses_the_confirmed_admin_record(tmp_path):
+    eng = live_engine(tmp_path)
+    record = dict(eng._admin_settings(), admin_tcp_ports=[2222])
+    (eng.store.dir / "init-confirmed").write_text(json.dumps({"admin": record}))
+    view = eng.settings_view()
+    assert view["admin_in_force"] and view["admin"]["admin_tcp_ports"] == [2222]
+    assert view["admin_differs"] and view["admin_why_not"] is None
+
+
+def test_settings_view_without_a_record_or_when_off(tmp_path):
+    eng = live_engine(tmp_path)                        # marker is "x": no record
+    view = eng.settings_view()
+    assert not view["admin_in_force"] and view["admin_why_not"] == "no_record"
+    assert view["admin"]["lan_if"] == eng.config.lan_if
+    (eng.store.dir / "init-confirmed").unlink()
+    view = eng.settings_view()
+    assert view["admin_why_not"] == "off" and view["built_matches"] is None
+
+
+def test_settings_view_notices_an_edit_that_is_not_built_in(tmp_path):
+    eng = live_engine(tmp_path)
+    apply_ok(eng, [NTP])
+    assert eng.settings_view()["built_matches"] is True
+    eng.config.log_blocked = not eng.config.log_blocked   # changes the compiled rules
+    assert eng.settings_view()["built_matches"] is False
+    eng.config.nft_path.unlink()
+    assert eng.settings_view()["built_matches"] is None
+
+
+def test_settings_view_has_no_secrets(tmp_path):
+    eng = live_engine(tmp_path)
+    eng.config.web_password_hash, eng.config.web_user = "pbkdf2_sha256$1$aa$bb", "secret-user"
+    text = json.dumps(eng.settings_view(), default=str)
+    assert "pbkdf2" not in text and "secret-user" not in text and str(eng.config.state_dir) not in text
+
+
+def test_status_counts_lan_records(tmp_path):
+    eng = live_engine(tmp_path)
+    apply_ok(eng, [dict(op="set_dns", hostname="printer", ip="192.168.10.9")])
+    st = eng.status()
+    assert st["dns_name_count"] == 1 and st["reservation_count"] == 0
