@@ -435,14 +435,51 @@ def test_overview_with_a_pending_reload(tmp_path):
 
 
 def test_firewall_and_settings_with_a_pending_init(tmp_path):
-    for eng in (first_activation_pending(tmp_path / "f"), reload_pending(tmp_path / "r")):
+    # A first switch-on has nothing running to compare with, so all four cards carry the notice.
+    for eng, notices in ((first_activation_pending(tmp_path / "f"), 4), (reload_pending(tmp_path / "r"), 2)):
         view = eng.settings_view()
         html = render_firewall(eng.status(), firewall_admin(view), eng.page_state())
         assert NOTHING not in html and CANNOT_SAY in html
         assert "SSH on port" not in html and "status page on port" not in html
+        always_on = html.split("Admin access from the internet side", 1)[1]
+        assert CANNOT_SAY in always_on and ">Off<" not in always_on
         html = render_settings(view)
-        assert html.count(INIT_SETTINGS) == 2 and "In force since" not in html
+        assert html.count(INIT_SETTINGS) == notices and "In force since" not in html
         assert "different admin settings" not in html
+
+
+def test_a_pending_first_activation_never_reads_as_off(tmp_path):
+    eng = first_activation_pending(tmp_path)
+    html = render_settings(eng.settings_view())
+    assert "the firewall is off" not in html
+    behaviour = html.split("<h2>Behaviour</h2>", 1)[1]    # the notice sits only over the rows it describes
+    assert (behaviour.index("Unconfirmed changes undo after") < behaviour.index(INIT_SETTINGS)
+            < behaviour.index("QUIC"))
+    html = render_overview(eng.status())
+    assert "Not protecting right now" not in html and "Switch-on waiting for confirmation" in html
+
+
+def test_a_pending_reload_never_states_the_old_admin_access(tmp_path):
+    eng = reload_pending(tmp_path)
+    old = dict(eng._admin_settings(), wan_sources=["203.0.113.0/24"], wan_status_page=True)
+    (eng.store.dir / "init-confirmed").write_text(json.dumps({"admin": old}))
+    st = eng.status()
+    assert st["wan_admin"]["ssh_sources"]                  # the record still says the old thing
+    for html in (render_overview(st), render_firewall(st, firewall_admin(eng.settings_view()), eng.page_state())):
+        assert "203.0.113.0/24" not in html and "This status page" not in html
+        assert "Admin access from the WAN side" not in html
+        assert CANNOT_SAY in html.split("Let in from the internet", 1)[1]
+    assert "entries</span>" not in render_overview(st) and "entry</span>" not in render_overview(st)
+
+
+def test_a_gateway_that_is_off_still_says_so(tmp_path):
+    eng = live_engine(tmp_path, activated=False)
+    html = render_settings(eng.settings_view())
+    assert html.count("From config.yaml. Not in force: the firewall is off.") == 4 and INIT_SETTINGS not in html
+    html = render_overview(eng.status())
+    assert "Not protecting right now" in html and "Switch-on waiting for confirmation" not in html
+    html = render_firewall(eng.status(), None, "off")
+    assert ">Off<" in html.split("Admin access from the internet side", 1)[1]
 
 
 def test_settings_page_without_a_pending_init_keeps_its_notices():

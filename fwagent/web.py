@@ -183,6 +183,8 @@ def let_in_rows(st: dict) -> list[tuple[str, str, str]]:
     rows = [(f'{str(f["protocol"]).upper()} port {f["wan_port"]}',
              f'anyone on the internet → {f["ip"]} port {f["destination_port"]}', "Open to all")
             for f in st.get("port_forwards", [])]
+    if st.get("init_pending"):  # the record describes the last confirmed switch-on, not this one
+        return rows + [("Admin access from the internet side", CANNOT_SAY, "Switch-on")]
     wa = st.get("wan_admin") or {}
     if wa.get("ssh_sources"):
         rows.append(("SSH with a key", f'from {wa["ssh_sources"]} → this gateway', "Set by the owner"))
@@ -234,7 +236,8 @@ def render_overview(st: dict) -> str:
     wan, lan = st["wan"], st["lan"]
     wa = st.get("wan_admin") or {}
     wan_parts = ([f"SSH with a key from {wa['ssh_sources']}"] if wa.get("ssh_sources") else []) + (["this status page"] if wa.get("status_page") else [])
-    wan_note = f' <b>Admin access from the WAN side:</b> {escape("; ".join(wan_parts))}.' if wan_parts else ""
+    wan_note = (f' <b>Admin access from the WAN side:</b> {escape("; ".join(wan_parts))}.'
+                if wan_parts and not st.get("init_pending") else "")
     pending = _needs_a_person(st)
     n_rules, learned = len(st["rules"]), sum(r["learned_ips"] for r in st["rules"])
     rules = ""
@@ -250,6 +253,13 @@ def render_overview(st: dict) -> str:
         for t, d, m in let_in_rows(st)
     ) or empty_let_in(st, not st.get("off_unfinished") and st.get("activated", True) and st.get("table_loaded", True))
     n_in = len(let_in_rows(st))
+    in_count = "" if st.get("init_pending") else f'{n_in} {"entry" if n_in == 1 else "entries"}'
+    if st.get("activated", True) and st.get("table_loaded", True):
+        gateway_line = "Default: block everything"
+    elif st.get("init_pending"):  # rules may already be live: not "off", not yet confirmed
+        gateway_line = "Switch-on waiting for confirmation"
+    else:
+        gateway_line = "Not protecting right now"
     changes = ""
     for c in st["recent_changes"][:5]:
         status = {"confirmed": "", "pending_confirm": " · waiting for confirmation", "rolled_back": " · rolled back"}.get(c.get("status"), "")
@@ -263,13 +273,13 @@ def render_overview(st: dict) -> str:
     return f"""{pending}
 <section class="card" style="padding:16px 20px;display:flex;flex-wrap:wrap;gap:16px;align-items:center">
 <div class="grow"><div class="sub">INTERNET · WAN</div><b>{escape(wan["name"])} · {escape(wan["state"])}</b><div class="sub mono">{escape(" ".join(wan["addresses"]) or "no address")}</div></div>
-<div class="grow" style="padding:12px 14px;border-radius:10px;background:#F0FDFA;border:1px solid #99F6E4"><div class="sub" style="color:#0F5F58">THIS GATEWAY</div><b style="color:#134E4A">{"Default: block everything" if st.get("activated", True) and st.get("table_loaded", True) else "Not protecting right now"}</b><div class="sub" style="color:#0F5F58">Only the rules below are let through</div></div>
+<div class="grow" style="padding:12px 14px;border-radius:10px;background:#F0FDFA;border:1px solid #99F6E4"><div class="sub" style="color:#0F5F58">THIS GATEWAY</div><b style="color:#134E4A">{gateway_line}</b><div class="sub" style="color:#0F5F58">Only the rules below are let through</div></div>
 <div class="grow"><div class="sub">LOCAL NETWORK · LAN</div><b>{escape(lan["name"])} · {st["devices_seen"]} devices</b><div class="sub mono">{escape(st["lan_address"])}</div></div>
 </section>
 <div class="cols">
 <section class="card c3"><div class="head"><h2>What is open</h2><a href="/firewall">Firewall</a></div>
 <div class="group">Allowed out to the internet <span>{n_rules} rule{"s" if n_rules != 1 else ""} · {learned} address{"es" if learned != 1 else ""} learned</span></div>{rules}
-<div class="group">Let in from the internet <span>{n_in} {"entry" if n_in == 1 else "entries"}</span></div>{let_in}
+<div class="group">Let in from the internet <span>{in_count}</span></div>{let_in}
 <div class="group">Everything else <span>{st["blocked_packets"]:,} blocked since the last change</span></div>
 <div class="row"><div class="grow"><div style="font-weight:500">Everything else</div>
 <div class="sub">Including outside DNS servers, encrypted DNS (DoH/DoT) and QUIC</div></div><span class="pill no">Blocked</span><a href="/activity">Activity</a></div>
@@ -326,6 +336,8 @@ def render_firewall(st: dict, admin: dict | None = None, state: str = "protectin
     wa = st.get("wan_admin") or {}
     wan_parts = ([f"SSH with a key from {wa['ssh_sources']}"] if wa.get("ssh_sources") else []) + (["this status page"] if wa.get("status_page") else [])
     wan_text = "; ".join(wan_parts) if wan_parts else "Off"
+    if st.get("init_pending"):  # the record describes the last confirmed switch-on, not this one
+        wan_text = CANNOT_SAY
     always = [
         ("Admin access from the LAN", lan_admin),
         ("DNS and DHCP for LAN devices", "The gateway answers DNS and hands out addresses on the LAN."),
@@ -364,8 +376,11 @@ def render_settings(view: dict) -> str:
         admin_note = "From config.yaml. Not in force."
     differs = ("config.yaml has different admin settings that are not in force yet. "
                "Run fw-agent init on the gateway to switch to them.") if view.get("admin_differs") and not init_pending else ""
-    if why == "off":
+    off = why == "off" and not init_pending  # a first switch-on awaiting confirmation is not "off"
+    if off:
         built_note = "From config.yaml. Not in force: the firewall is off."
+    elif why == "off":
+        built_note = admin_note
     else:
         built_note = {True: "Matches the rules that are running.",
                       False: "config.yaml has been edited; these take effect with the next applied change or fw-agent init."
@@ -394,7 +409,7 @@ def render_settings(view: dict) -> str:
               + ". A chat session that is already open keeps the tools it started with.")]
     built = [("QUIC (UDP 443) for web rules", "Allowed" if view.get("allow_quic") else "Blocked"),
              ("Blocked traffic is logged", yn(view.get("log_blocked")))]
-    if why == "off":
+    if off:
         behaviour = card("Behaviour", note(built_note), first + built)
     else:
         behaviour = ('<section class="card"><div class="head"><h2>Behaviour</h2></div>'
