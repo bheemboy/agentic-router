@@ -229,12 +229,18 @@ Then just ask, e.g. "allow NTP to ntp.global.net". The assistant shows you the p
 - **Raw rules** shows exactly what is loaded in the running firewall, for the curious.
 
 The addresses of the older pages (port forwarding, DHCP, DNS, blocked, history) still work and
-take you to the matching new page.
+show the matching new page.
 
 It is view-only: there are no buttons, and it can't change anything. It has one shared login (user
 `admin`, the password you set with `fw-agent hash-password`); give it only to people who may see
 what your network is allowed to reach. It's reachable only from the LAN unless you set
 `wan_status_page: true`, and only by the address you connected to.
+
+### DHCP reservations and local DNS in chat
+
+Ask for a DHCP reservation, a static DNS record, or both in one change. For example, “Reserve the next low IP for the laptop using its wired MAC, and add a static DNS record for its hostname.” Review the proposed MAC, name and IPv4 address, then approve in chat. The assistant confirms through a fresh SSH login, checks the configured records and queries the gateway DNS server. The client receives its reservation when it obtains a new lease.
+
+A reservation uses a single-label hostname. A static DNS record accepts a local hostname or a name under `home.arpa`. It can exist without a lease. Multiple names can point to one LAN IP. Removing an explicit DNS record leaves any independent DHCP-derived name in effect. Chat can change entries it manages. Existing devices in the owner's configuration remain visible in inventory.
 
 **It is HTTPS only.** The gateway makes its own certificate the first time the page starts (valid
 for 15 years, key readable by root only), so nothing is bought or renewed. Because nobody vouches
