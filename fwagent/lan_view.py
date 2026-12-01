@@ -133,14 +133,6 @@ def notices(warnings):
     return "".join(f'<p class="banner">{escape(w)}</p>' for w in warnings)
 
 
-def dns_tabs(active):
-    links = []
-    for label, url in (("Host Overrides", "/dns"), ("Recent Queries", "/dns/queries")):
-        state = ' aria-current="page"' if active == label else ""
-        links.append(f'<a href="{url}"{state}>{label}</a>')
-    return '<div class="dns-tabs" aria-label="DNS views">' + "".join(links) + '</div>'
-
-
 def render_network(conf, leases, network, pool, server, hostname=None, now=None):
     warnings = []
     now = now or datetime.now()
@@ -203,7 +195,7 @@ def render_queries(conf, leases, log, server, selected="", hostname="", reverse=
         for name, expected in names.items():
             if not HOST.fullmatch(name) or len(name) > 253:
                 continue
-            detail += f'<p><a href="/dns/queries/{selected}/lookup/{name}">Check DNS for {name}</a>'
+            detail += f'<p><a href="/activity/dns/{selected}/lookup/{name}">Check DNS for {name}</a>'
             if hostname == name:
                 result, answers = lookup(name, server)
                 if answers:
@@ -211,19 +203,19 @@ def render_queries(conf, leases, log, server, selected="", hostname="", reverse=
                 detail += " — " + escape(", ".join(answers + [result]))
             detail += "</p>"
         if not detail and selected in clients:
-            detail = f'<p><a href="/dns/queries/{selected}/reverse">Look up hostname by IP</a></p>'
+            detail = f'<p><a href="/activity/dns/{selected}/reverse">Look up hostname by IP</a></p>'
             if reverse:
                 result, answers = lookup(ipaddress.ip_address(selected).reverse_pointer, server, "PTR")
                 detail += "<p>" + escape(", ".join(answers or [result])) + "</p>"
-    filters = '<a href="/dns/queries">All clients</a>' + "".join(
-        f' · <a href="/dns/queries/{addr}">{addr}</a>' for addr in sorted(clients | ({selected} if selected else set())))
+    filters = '<a href="/activity/dns">All clients</a>' + "".join(
+        f' · <a href="/activity/dns/{addr}">{addr}</a>' for addr in sorted(clients | ({selected} if selected else set())))
     filtered = (q for q in queries if not selected or q[1] == selected)
-    rows = "".join(f'<tr><td>{stamp}</td><td><a href="/dns/queries/{client}">{client}</a></td>'
+    rows = "".join(f'<tr><td>{stamp}</td><td><a href="/activity/dns/{client}">{client}</a></td>'
                    f'<td>{escape(name)}</td><td>{escape(kind)}</td></tr>'
                    for stamp, client, kind, name in islice(filtered, 100))
-    return (dns_tabs("Recent Queries") + notices(warnings) + '<section class="card"><div class="head">'
-            '<h2>Recent Queries</h2></div><details><summary>Client IP · '
+    return (notices(warnings) + '<section class="card"><div class="head">'
+            '<h2>DNS lookups</h2></div><details><summary>Device address · '
             + (selected or "All clients") + '</summary><p>' + filters + '</p></details>'
             + detail + '<p>Up to 100 queries from the last 15 minutes.</p>'
-            + '<table><tr><th>Time</th><th>Client IP</th><th>Hostname requested</th><th>Type</th></tr>'
+            + '<table><tr><th>Time</th><th>Device address</th><th>Name asked for</th><th>Type</th></tr>'
             + rows + '</table>' + ('' if rows else '<p>No matching queries.</p>') + '</section>')

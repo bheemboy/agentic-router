@@ -64,7 +64,6 @@ nav a small{display:block;font-size:12px;color:#6B7280;font-weight:400}
 .group:first-of-type{border-top:0}.group span{font-weight:400;text-transform:none;letter-spacing:0}
 .tabs{display:flex;gap:20px;border-bottom:1px solid #D1D5DB}.tabs a{padding:8px 0}.tabs [aria-current]{border-bottom:3px solid #0F766E;font-weight:600}
 dl{display:grid;grid-template-columns:minmax(140px,220px) 1fr;margin:0}dt,dd{margin:0;padding:10px 12px 10px 0;border-top:1px solid #F0F1F3}dt{color:#4B5563}
-.dns-tabs{display:flex;gap:20px;border-bottom:1px solid #D1D5DB}.dns-tabs a{padding:8px 0}.dns-tabs [aria-current]{border-bottom:3px solid #0F766E;font-weight:600}
 main{flex:999 1 560px;min-width:0;display:flex;flex-direction:column;gap:20px}
 .card{background:#fff;border:1px solid #E5E7EB;border-radius:12px;padding:6px 20px 12px}
 .card h2{margin:0;font-size:16px;font-weight:600}.head{display:flex;align-items:center;justify-content:space-between;padding:12px 0}
@@ -116,6 +115,32 @@ PILLS = {"protecting": ("ok", "Protecting"), "off": ("no", "Off"), "attention": 
 
 def intro(heading: str, sentence: str) -> str:
     return f'<div class="intro"><h1>{escape(heading)}</h1><p>{escape(sentence)}</p></div>'
+
+
+ACTIVITY_INTRO = intro("Activity", "What the gateway has blocked, what was changed, and what devices have been looking up.")
+
+
+def activity_tabs(active: str) -> str:
+    links = "".join(
+        f'<a href="{url}"' + (' aria-current="page"' if key == active else "") + f'>{label}</a>'
+        for key, url, label in (("blocked", "/activity", "Blocked"), ("changes", "/activity/changes", "Changes"),
+                                ("dns", "/activity/dns", "DNS lookups")))
+    return f'<div class="tabs" aria-label="Activity views">{links}</div>'
+
+
+def render_activity_blocked(blocks: list[dict]) -> str:
+    rows = "".join(f'<tr><td>{escape(b["device"])}</td><td class="mono">{escape(b["destination"])}</td><td>{b["count"]}</td></tr>' for b in blocks)
+    return f'<section class="card"><div class="head"><h2>Blocked, last 24 hours</h2></div><table><tr><th>Device</th><th>Tried to reach</th><th>Times</th></tr>{rows}</table></section>'
+
+
+def render_activity_changes(history: list[dict]) -> str:
+    rows = ""
+    for e in history:
+        diff = "<br>".join(escape(str(d)) for d in e.get("diff", []))
+        rows += (f'<tr><td>{_when(e.get("time"))}</td><td>"{escape(str(e.get("command") or e.get("summary", "")))}"'
+                 f'<div class="sub" style="white-space:pre-wrap">{diff}</div></td>'
+                 f'<td>{escape(str(e["status"]).replace("_", " "))}</td><td>{escape(str(e.get("via", "")))}</td></tr>')
+    return f'<section class="card"><div class="head"><h2>Change history</h2></div><table><tr><th>When</th><th>Change</th><th>Status</th><th>Via</th></tr>{rows}</table></section>'
 
 
 def page(title: str, active: str, body: str, refresh: bool = False, script: str = "", state: str | None = None) -> str:
@@ -541,7 +566,7 @@ class Handler(BaseHTTPRequestHandler):
                 eng.config.dnsmasq_path, eng.lease_file, eng.config.lan_network, eng.config.dhcp_range,
                 eng.config.lan_ip, m[1])
             return self._send(self._page("Network", "network", body))
-        if m := re.fullmatch(r"(?:/dns/queries|/lan)(?:/([0-9a-fA-F:.]{2,45})(?:/(reverse)|/lookup/([A-Za-z0-9.-]{1,253}))?)?", path):
+        if m := re.fullmatch(r"(?:/activity/dns|/dns/queries|/lan)(?:/([0-9a-fA-F:.]{2,45})(?:/(reverse)|/lookup/([A-Za-z0-9.-]{1,253}))?)?", path):
             addr, reverse, name = m.groups()
             if addr:
                 try:
@@ -550,19 +575,13 @@ class Handler(BaseHTTPRequestHandler):
                     return self._plain(404, "Invalid client address")
             body = render_queries(eng.config.dnsmasq_path, eng.lease_file, eng.dns_log, eng.config.lan_ip,
                                   selected=addr, hostname=name, reverse=bool(reverse))
-            return self._send(self._page("Recent Queries", "dns", body))
-        if path == "/blocked":
-            blocks = eng.recent_blocks(since="-24h", top=50)
-            rows = "".join(f'<tr><td>{escape(b["device"])}</td><td class="mono">{escape(b["destination"])}</td><td>{b["count"]}</td></tr>' for b in blocks)
-            return self._send(self._page("Blocked", "blocked", f'<section class="card"><div class="head"><h2>Blocked, last 24 hours</h2></div><table><tr><th>Device</th><th>Tried to reach</th><th>Times</th></tr>{rows}</table></section>'))
-        if path == "/history":
-            rows = ""
-            for e in list(reversed(eng.store.history()))[:200]:
-                diff = "<br>".join(escape(str(d)) for d in e.get("diff", []))
-                rows += (f'<tr><td>{_when(e.get("time"))}</td><td>"{escape(str(e.get("command") or e.get("summary", "")))}"'
-                         f'<div class="sub" style="white-space:pre-wrap">{diff}</div></td>'
-                         f'<td>{escape(str(e["status"]).replace("_", " "))}</td><td>{escape(str(e.get("via", "")))}</td></tr>')
-            return self._send(self._page("History", "history", f'<section class="card"><div class="head"><h2>Change history</h2></div><table><tr><th>When</th><th>Change</th><th>Status</th><th>Via</th></tr>{rows}</table></section>'))
+            return self._send(self._page("DNS lookups", "activity", ACTIVITY_INTRO + activity_tabs("dns") + body))
+        if path in ("/activity", "/blocked"):
+            body = render_activity_blocked(eng.recent_blocks(since="-24h", top=50))
+            return self._send(self._page("Activity", "activity", ACTIVITY_INTRO + activity_tabs("blocked") + body))
+        if path in ("/activity/changes", "/history"):
+            body = render_activity_changes(list(reversed(eng.store.history()))[:200])
+            return self._send(self._page("Activity", "activity", ACTIVITY_INTRO + activity_tabs("changes") + body))
         if path == "/raw":
             raw = eng.sys.run(["nft", "list", "table", "inet", "fwagent"], check=False, mutating=False)
             return self._send(self._page("Raw rules", "raw", f'<section class="card" style="padding:16px 20px"><h2 style="margin-bottom:10px">Active nftables rules</h2><pre>{escape(raw or "(table not loaded)")}</pre></section>'))

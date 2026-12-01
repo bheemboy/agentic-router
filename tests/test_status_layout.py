@@ -235,3 +235,29 @@ def test_network_addresses_old_and_new(tmp_path):
         assert get("/dns/lookup/" + "a" * 300)[0] == 404
     finally:
         get.server.shutdown(); get.server.server_close()
+
+
+def test_activity_tabs_and_old_addresses(tmp_path):
+    get = served(tmp_path)
+    try:
+        for paths, text in ((("/activity", "/blocked"), "Blocked, last 24 hours"),
+                            (("/activity/changes", "/history"), "Change history"),
+                            (("/activity/dns", "/dns/queries"), "Up to 100 queries from the last 15 minutes.")):
+            for path in paths:
+                assert get(path, auth=None)[0] == 401
+                status, _, body = get(path)
+                assert status == 200 and text in body
+                assert 'href="/activity/changes"' in body and 'href="/activity/dns"' in body
+        assert get("/activity/dns/192.168.10.5")[0] == 200
+        assert get("/lan/192.168.10.5")[0] == 200
+        for bad in ("/activity/dns/zz", "/lan/999.1.1.1", "/activity/nope", "/activity/dns/1.2.3.4/reverse/x"):
+            assert get(bad)[0] == 404
+    finally:
+        get.server.shutdown(); get.server.server_close()
+
+
+def test_changes_tab_escapes_history(tmp_path):
+    from fwagent.web import render_activity_changes
+    html = render_activity_changes([dict(id="a", time="x", command="<script>c</script>", summary="s",
+                                         diff=["<b>d</b>"], status="confirmed", via="<i>v</i>")])
+    assert "<script>c" not in html and "<b>d" not in html and "<i>v" not in html and "unknown time" in html
