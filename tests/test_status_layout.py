@@ -371,3 +371,170 @@ def test_only_get_is_answered_on_new_addresses(tmp_path):
                 c.close()
     finally:
         get.server.shutdown(); get.server.server_close()
+
+
+# ---- final review fixes
+
+from fwagent.web import render_firewall, firewall_admin, render_activity_blocked, render_activity_changes
+
+INIT_ROW = ("A switch-on (fw-agent init) is waiting for confirmation. What this page shows may not match "
+            "what is running until it is confirmed or undone.")
+INIT_SETTINGS = ("A switch-on (fw-agent init) is waiting for confirmation. These may not match what is "
+                 "running until it is confirmed or undone.")
+CANNOT_SAY = "Cannot say while a switch-on is waiting for confirmation."
+NOT_PROTECTING = ("The firewall is not protecting right now, so this page shows what is set up, not what is "
+                  'being enforced. See the <a href="/">Overview</a>.')
+SET_UP = "Nothing is set up to be let in."
+
+
+def write_init_pending(eng, kind, **admin_over):
+    """The marker as `Engine.init` writes it (see the marker built in engine.init)."""
+    marker = {"at": datetime.now().astimezone().isoformat(), "nonce": "n", "kind": kind,
+              "admin": dict(eng._admin_settings(), **admin_over)}
+    (eng.store.dir / "init-pending").write_text(json.dumps(marker))
+
+
+def first_activation_pending(tmp_path):
+    eng = live_engine(tmp_path, activated=False)
+    write_init_pending(eng, "first")
+    return eng
+
+
+def reload_pending(tmp_path):
+    eng = live_engine(tmp_path)
+    (eng.store.dir / "init-confirmed").write_text(json.dumps({"admin": eng._admin_settings()}))
+    apply_ok(eng, [NTP])
+    eng.config.wan_status_page = True                     # config.yaml edited, init re-run
+    write_init_pending(eng, "reload")
+    return eng
+
+
+def test_page_state_and_settings_view_see_a_pending_init(tmp_path):
+    eng = first_activation_pending(tmp_path / "first")
+    assert eng.page_state() == "attention" and eng.settings_view()["init_pending"] is True
+    (eng.store.dir / "off-pending").write_text("x")        # a recorded switch-off still wins
+    assert eng.page_state() == "off"
+    eng = reload_pending(tmp_path / "reload")
+    assert eng.page_state() == "attention" and eng.settings_view()["init_pending"] is True
+    (eng.store.dir / "init-pending").unlink()
+    assert eng.page_state() == "protecting" and eng.settings_view()["init_pending"] is False
+
+
+def test_overview_with_a_pending_first_activation(tmp_path):
+    html = render_overview(first_activation_pending(tmp_path).status())
+    assert INIT_ROW in html and "The firewall is off" not in html
+    assert html.split('<div class="grow">', 1)[1].startswith(INIT_ROW)   # the first row
+    assert NOTHING not in html and CANNOT_SAY in html
+
+
+def test_overview_with_a_pending_reload(tmp_path):
+    html = render_overview(reload_pending(tmp_path).status())
+    assert INIT_ROW in html and "different admin settings" not in html
+    assert NOTHING not in html and CANNOT_SAY in html
+    assert html.split('<div class="grow">', 1)[1].startswith(INIT_ROW)   # the first row
+
+
+def test_firewall_and_settings_with_a_pending_init(tmp_path):
+    for eng in (first_activation_pending(tmp_path / "f"), reload_pending(tmp_path / "r")):
+        view = eng.settings_view()
+        html = render_firewall(eng.status(), firewall_admin(view), eng.page_state())
+        assert NOTHING not in html and CANNOT_SAY in html
+        assert "SSH on port" not in html and "status page on port" not in html
+        html = render_settings(view)
+        assert html.count(INIT_SETTINGS) == 2 and "In force since" not in html
+        assert "different admin settings" not in html
+
+
+def test_settings_page_without_a_pending_init_keeps_its_notices():
+    html = render_settings(view(init_pending=False))
+    assert "In force since the last fw-agent init." in html and INIT_SETTINGS not in html
+    html = render_settings(view(admin_in_force=False, admin_why_not="something-else"))
+    assert "From config.yaml. Not in force." in html and "no record" not in html
+
+
+def test_firewall_page_when_not_protecting(tmp_path):
+    for state in ("off", "attention"):
+        st = live_engine(tmp_path / state).status()
+        html = render_firewall(st, None, state)
+        assert NOT_PROTECTING in html and "What is set up to be let through." in html
+        assert "Anything not on this page is blocked" not in html
+        assert SET_UP in html and NOTHING not in html
+        assert html.index(NOT_PROTECTING) < html.index("Allowed out to the internet")
+    html = render_firewall(live_engine(tmp_path / "p").status(), None, "protecting")
+    assert NOT_PROTECTING not in html and NOTHING in html
+    assert "Everything that is let through. Anything not on this page is blocked." in html
+
+
+def test_served_firewall_page_when_off_or_not_loaded(tmp_path):
+    for name, kw, pill in (("off", dict(activated=False), ">Off<"), ("nl", dict(table=False), ">Needs attention<")):
+        get = served(tmp_path / name, **kw)
+        try:
+            status, _, body = get("/firewall")
+            assert status == 200 and NOT_PROTECTING in body and pill in body
+            assert "Anything not on this page is blocked" not in body
+        finally:
+            get.server.shutdown(); get.server.server_close()
+
+
+def test_overview_let_in_when_not_protecting(tmp_path):
+    off = render_overview(live_engine(tmp_path / "off", activated=False).status())
+    assert SET_UP in off and NOTHING not in off and "The firewall is off" in off
+    not_loaded = render_overview(live_engine(tmp_path / "nl").status())
+    assert SET_UP in not_loaded and NOTHING not in not_loaded and "not loaded right now" in not_loaded
+    eng = live_engine(tmp_path / "u")
+    (eng.store.dir / "off-pending").write_text("x")
+    html = render_overview(eng.status())
+    assert SET_UP in html and NOTHING not in html
+
+
+def test_built_matches_ignores_admin_only_edits(tmp_path):
+    eng = live_engine(tmp_path)
+    (eng.store.dir / "init-confirmed").write_text(json.dumps({"admin": eng._admin_settings()}))
+    apply_ok(eng, [NTP])
+    assert eng.settings_view()["built_matches"] is True
+    eng.config.admin_tcp_ports = [2222]
+    v = eng.settings_view()
+    assert v["built_matches"] is True and v["admin_differs"] is True
+    eng.config.log_blocked = not eng.config.log_blocked
+    assert eng.settings_view()["built_matches"] is False
+
+
+def test_changes_tolerate_missing_and_null_fields(tmp_path):
+    html = render_activity_changes([dict(id="a", time=None, summary="s")])
+    assert "Change history" in html
+    st = live_engine(tmp_path).status()
+    st["recent_changes"] = [dict(id="a", time=None, summary="<b>s</b>", command=None, status="confirmed",
+                                 via=None, approved_by=None)]
+    html = render_overview(st)
+    assert "&lt;b&gt;s" in html and "None" not in html
+
+
+def test_rule_page_highlights_firewall_in_the_menu(tmp_path):
+    get = served(tmp_path)
+    try:
+        apply_ok(get.eng, [NTP])
+        rid = get.eng.policy().rules[0].id
+        status, _, body = get(f"/rule/{rid}")
+        assert status == 200 and '<a href="/firewall" class="on">' in body
+        assert '<a href="/" class="on">' not in body
+    finally:
+        get.server.shutdown(); get.server.server_close()
+
+
+def test_blocked_table_escapes():
+    html = render_activity_blocked([dict(device="<script>d</script>", destination="<img src=x>", count=3)])
+    assert "<script>d" not in html and "<img" not in html and "&lt;img src=x&gt;" in html
+
+
+def test_dns_lookups_table_escapes(tmp_path):
+    from fwagent.lan_view import render_queries
+    conf, leases, log = tmp_path / "conf", tmp_path / "leases", tmp_path / "dns.log"
+    conf.touch(); leases.touch()
+    log.write_text("Nov 29 11:59:59 dnsmasq[1]: query[A] <script>q</script>.example from 192.168.10.5\n")
+    html = render_queries(conf, leases, log, "192.168.10.1", now=datetime(2026, 11, 29, 12))
+    assert "<script>q" not in html and "&lt;script&gt;q&lt;/script&gt;.example" in html
+
+
+def test_dead_css_is_gone():
+    from fwagent.web import CSS
+    assert ".tile" not in CSS and "button{" not in CSS

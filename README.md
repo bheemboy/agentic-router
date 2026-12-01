@@ -213,7 +213,7 @@ Then just ask, e.g. "allow NTP to ntp.global.net". The assistant shows you the p
   command; if nobody does within 60 seconds, the change is undone.
 
 ### Status page
-`https://<lan address>:8080/` has six pages, listed in the menu along the top:
+`https://<lan address>:8080/` has six pages, listed in the menu at the side:
 
 - **Overview** says whether the firewall is working, with a red banner if it is off, its rules
   aren't loaded, a rollback needs attention, or SSH from the WAN side is no longer key-only. It

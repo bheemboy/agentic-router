@@ -69,10 +69,7 @@ main{flex:999 1 560px;min-width:0;display:flex;flex-direction:column;gap:20px}
 .card h2{margin:0;font-size:16px;font-weight:600}.head{display:flex;align-items:center;justify-content:space-between;padding:12px 0}
 .row{display:flex;align-items:center;gap:14px;padding:12px 0;border-top:1px solid #F0F1F3}
 .grow{flex:1;min-width:0}.sub{font-size:13px;color:#4B5563}
-.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px}
-.tile{background:#fff;border:1px solid #E5E7EB;border-radius:12px;padding:14px 16px}.tile b{display:block;font-size:24px;font-weight:600}
 .cols{display:flex;flex-wrap:wrap;gap:20px;align-items:flex-start}.c3{flex:3 1 420px;min-width:0}.c2{flex:2 1 300px;min-width:0;display:flex;flex-direction:column;gap:20px}
-button{font:inherit;cursor:pointer;background:#fff;border:1px solid #D1D5DB;border-radius:8px;padding:6px 12px;min-height:36px}
 .note{margin-top:6px;padding:12px 14px;border-radius:10px;background:#F9FAFB;font-size:13px;color:#374151}
 table{width:100%;border-collapse:collapse;font-size:13px}th{text-align:left;font-weight:500;color:#4B5563}
 td,th{padding:9px 12px 9px 0;border-top:1px solid #F0F1F3}
@@ -139,7 +136,7 @@ def render_activity_changes(history: list[dict]) -> str:
         diff = "<br>".join(escape(str(d)) for d in e.get("diff", []))
         rows += (f'<tr><td>{_when(e.get("time"))}</td><td>"{escape(str(e.get("command") or e.get("summary", "")))}"'
                  f'<div class="sub" style="white-space:pre-wrap">{diff}</div></td>'
-                 f'<td>{escape(str(e["status"]).replace("_", " "))}</td><td>{escape(str(e.get("via", "")))}</td></tr>')
+                 f'<td>{escape(str(e.get("status") or "").replace("_", " "))}</td><td>{escape(str(e.get("via") or ""))}</td></tr>')
     return f'<section class="card"><div class="head"><h2>Change history</h2></div><table><tr><th>When</th><th>Change</th><th>Status</th><th>Via</th></tr>{rows}</table></section>'
 
 
@@ -164,6 +161,21 @@ def page(title: str, active: str, body: str, refresh: bool = False, script: str 
 
 NONCE_MARK = "@@FWAGENT-NONCE@@"
 RED = 'style="background:#FEE2E2;color:#991B1B"'
+NOTHING_IN = "Nothing. No connection can start from the internet."
+NOTHING_SET_UP = "Nothing is set up to be let in."
+CANNOT_SAY = "Cannot say while a switch-on is waiting for confirmation."
+INIT_WAITING = "A switch-on (fw-agent init) is waiting for confirmation."
+
+
+def empty_let_in(st: dict, protecting: bool) -> str:
+    """What to say when nothing is let in: only a gateway that is protecting can say "nothing"."""
+    if st.get("init_pending"):
+        text = CANNOT_SAY
+    elif protecting:
+        text = NOTHING_IN
+    else:
+        text = NOTHING_SET_UP
+    return f'<div class="row sub">{escape(text)}</div>'
 
 
 def let_in_rows(st: dict) -> list[tuple[str, str, str]]:
@@ -186,10 +198,15 @@ def _needs_a_person(st: dict) -> str:
     def add(text: str, kind: str = "warn", label: str = "Needs attention") -> None:
         items.append(f'<div class="row"><span class="pill {kind}">{label}</span><div class="grow">{text}</div></div>')
 
+    init_pending = bool(st.get("init_pending"))
+    if init_pending:
+        add(f'{escape(INIT_WAITING)} What this page shows may not match what is running until it is confirmed or undone.',
+            "warn", "Switch-on")
     if st.get("off_unfinished"):
         add('<b>Switch-off not finished.</b> Routing is stopped, but the firewall rules may still be loaded on this machine. Run <span class="mono">fw-agent off</span> on the gateway again.', "no", "Off")
     elif not st.get("activated", True):
-        add('<b>The firewall is off.</b> Nothing is being blocked or routed by Agentic Router. Switch it on from the gateway with <span class="mono">fw-agent init</span>.', "no", "Off")
+        if not init_pending:  # a pending first switch-on is not "off": its row above says why
+            add('<b>The firewall is off.</b> Nothing is being blocked or routed by Agentic Router. Switch it on from the gateway with <span class="mono">fw-agent init</span>.', "no", "Off")
     elif not st.get("table_loaded", True):
         add('<b>The firewall rules are not loaded right now.</b> Something removed them from the running system. They are reloaded automatically within seconds; if this message stays, run <span class="mono">fw-agent init</span> on the gateway.', "no", "Not loaded")
     for e in st.get("needs_repair", []):
@@ -202,7 +219,7 @@ def _needs_a_person(st: dict) -> str:
         add(f'Change "{escape(str(p.get("summary", "")))}" is applied and waiting for its lockout test. '
             f'It will be undone automatically at {_when(p.get("confirm_by"))} unless '
             f'<span class="mono">fw-agent confirm {escape(str(p["id"]))}</span> succeeds first.', "warn", "Lockout test")
-    if wa.get("config_differs"):
+    if wa.get("config_differs") and not init_pending:
         add('config.yaml has different admin settings that are not in force yet. Run <span class="mono">fw-agent init</span> on the gateway to switch to them.')
     for prop in st.get("proposals", []):
         add(f'Waiting for approval: "{escape(prop["summary"])}" (from {escape(prop.get("via", "?"))}). <a href="/proposal/{escape(prop["id"])}">View</a>')
@@ -231,13 +248,14 @@ def render_overview(st: dict) -> str:
         f'<div class="row"><div class="grow"><div style="font-weight:500">{escape(t)}</div><div class="sub">{escape(d)}</div></div>'
         f'<span class="pill {"warn" if m == "Open to all" else "muted-pill"}">{escape(m)}</span></div>'
         for t, d, m in let_in_rows(st)
-    ) or '<div class="row sub">Nothing. No connection can start from the internet.</div>'
+    ) or empty_let_in(st, not st.get("off_unfinished") and st.get("activated", True) and st.get("table_loaded", True))
     n_in = len(let_in_rows(st))
     changes = ""
     for c in st["recent_changes"][:5]:
-        status = {"confirmed": "", "pending_confirm": " · waiting for confirmation", "rolled_back": " · rolled back"}.get(c["status"], "")
-        changes += f"""<div class="row"><div class="grow"><div>"{escape(c.get("command") or c["summary"])}"</div>
-<div class="sub">{_when(c["time"])} · {escape(c.get("approved_by", ""))} · via {escape(c["via"])}{status}</div></div></div>"""
+        status = {"confirmed": "", "pending_confirm": " · waiting for confirmation", "rolled_back": " · rolled back"}.get(c.get("status"), "")
+        asked = str(c.get("command") or c.get("summary") or "")
+        changes += f"""<div class="row"><div class="grow"><div>"{escape(asked)}"</div>
+<div class="sub">{_when(c.get("time"))} · {escape(str(c.get("approved_by") or ""))} · via {escape(str(c.get("via") or ""))}{status}</div></div></div>"""
     blocks = "".join(
         f'<div class="row" style="font-size:13px"><div class="grow"><div class="mono">{escape(b["destination"])}</div><div class="sub">{escape(b["device"])}</div></div><b>{b["count"]}</b></div>'
         for b in st["recent_blocks"][:5]
@@ -266,12 +284,15 @@ def render_overview(st: dict) -> str:
 
 
 def firewall_admin(view: dict) -> dict | None:
-    """The admin ports to state as fact: only those recorded when the firewall was switched on."""
-    return view.get("admin") if view.get("admin_in_force") else None
+    """The admin ports to state as fact: only those recorded when the firewall was switched on,
+    and not while a new switch-on is waiting for confirmation."""
+    return view.get("admin") if view.get("admin_in_force") and not view.get("init_pending") else None
 
 
-def render_firewall(st: dict, admin: dict | None = None) -> str:
-    """Everything that is let through. `admin` is Engine.settings_view()["admin"] (ports in force)."""
+def render_firewall(st: dict, admin: dict | None = None, state: str = "protecting") -> str:
+    """Everything that is let through. `admin` is Engine.settings_view()["admin"] (ports in force);
+    `state` is Engine.page_state(), the same the pill shows. Only a protecting gateway enforces it."""
+    protecting = state == "protecting"
     rule_rows = ""
     for r in st["rules"]:
         desc = r["plain"].split(": ", 1)[-1]
@@ -297,7 +318,7 @@ def render_firewall(st: dict, admin: dict | None = None) -> str:
         in_rows += (f'<tr><td>{escape(title)}</td><td>This gateway</td><td>{escape(detail)}</td>'
                     f'<td>Set by the owner in config.yaml, not by the AI.</td></tr>')
     let_in = (f'<div style="overflow-x:auto"><table><tr><th>Arrives on</th><th>Goes to</th><th>Who can connect</th><th>In plain English</th></tr>'
-              f'{in_rows}</table></div>') if in_rows else '<div class="row sub">Nothing. No connection can start from the internet.</div>'
+              f'{in_rows}</table></div>') if in_rows else empty_let_in(st, protecting)
     admin = admin or {}
     ports = ", ".join(str(x) for x in admin.get("admin_tcp_ports") or [])
     web = admin.get("web_port")
@@ -314,7 +335,12 @@ def render_firewall(st: dict, admin: dict | None = None) -> str:
     always_rows = "".join(
         f'<div class="row"><div class="grow"><div style="font-weight:500">{escape(t)}</div><div class="sub">{escape(d)}</div></div></div>'
         for t, d in always)
-    return (intro("Firewall", "Everything that is let through. Anything not on this page is blocked.")
+    warning = "" if protecting else (
+        f'<div class="banner" {RED}>The firewall is not protecting right now, so this page shows what is set up, '
+        'not what is being enforced. See the <a href="/">Overview</a>.</div>')
+    return (warning
+            + intro("Firewall", "Everything that is let through. Anything not on this page is blocked." if protecting
+                    else "What is set up to be let through.")
             + f'<section class="card"><div class="head"><h2>Allowed out to the internet</h2></div>{rules}</section>'
             + f'<section class="card"><div class="head"><h2>Let in from the internet</h2></div>{let_in}</section>'
             + f'<section class="card"><div class="head"><h2>Always on</h2><a href="/settings">Settings</a></div>{always_rows}'
@@ -325,14 +351,19 @@ def render_settings(view: dict) -> str:
     """How the gateway is set up, from Engine.settings_view() only. Holds no secrets or file locations."""
     a = view["admin"]
     why = view.get("admin_why_not")
-    if view.get("admin_in_force"):
+    init_pending = bool(view.get("init_pending"))
+    if init_pending:
+        admin_note = f"{INIT_WAITING} These may not match what is running until it is confirmed or undone."
+    elif view.get("admin_in_force"):
         admin_note = "In force since the last fw-agent init."
     elif why == "off":
         admin_note = "From config.yaml. Not in force: the firewall is off."
-    else:
+    elif why == "no_record":
         admin_note = "From config.yaml. There is no record of what the firewall was switched on with; run fw-agent init to make one."
+    else:
+        admin_note = "From config.yaml. Not in force."
     differs = ("config.yaml has different admin settings that are not in force yet. "
-               "Run fw-agent init on the gateway to switch to them.") if view.get("admin_differs") else ""
+               "Run fw-agent init on the gateway to switch to them.") if view.get("admin_differs") and not init_pending else ""
     if why == "off":
         built_note = "From config.yaml. Not in force: the firewall is off."
     else:
@@ -611,8 +642,8 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:  # never a traceback or a dropped connection
             self._error(RuntimeError(f"Unexpected problem ({type(e).__name__}). See `fw-agent status` on the gateway."), 500)
 
-    def _page(self, title: str, active: str, body: str, **kw) -> str:
-        return page(title, active, body, state=self.engine.page_state(), **kw)
+    def _page(self, title: str, active: str, body: str, state: str | None = None, **kw) -> str:
+        return page(title, active, body, state=state or self.engine.page_state(), **kw)
 
     def _get(self, path: str) -> None:
         eng = self.engine
@@ -621,9 +652,11 @@ class Handler(BaseHTTPRequestHandler):
         if m := re.fullmatch(r"/rule/([a-z0-9\-]{1,41})", path):
             raw = eng.sys.run(["nft", "list", "table", "inet", "fwagent"], check=False, mutating=False)
             body = render_rule(eng.status(), m.group(1), raw)
-            return self._send(self._page("Rule", "overview", body) if body else page("Not found", "", "<p>No such rule.</p>"), 200 if body else 404)
+            return self._send(self._page("Rule", "firewall", body) if body else page("Not found", "", "<p>No such rule.</p>"), 200 if body else 404)
         if path in ("/firewall", "/port-forwarding", "/rdp"):
-            return self._send(self._page("Firewall", "firewall", render_firewall(eng.status(), firewall_admin(eng.settings_view()))))
+            state = eng.page_state()  # one reading for both the pill and the page's own wording
+            body = render_firewall(eng.status(), firewall_admin(eng.settings_view()), state)
+            return self._send(self._page("Firewall", "firewall", body, state=state))
         if m := re.fullmatch(r"/(?:network|dhcp|lan|dns)|/(?:network|dns)/lookup/([A-Za-z0-9.-]{1,253})", path):
             body = intro("Network", "The devices on the LAN, the addresses they are given and the names they can be reached by.") + render_network(
                 eng.config.dnsmasq_path, eng.lease_file, eng.config.lan_network, eng.config.dhcp_range,

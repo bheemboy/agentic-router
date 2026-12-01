@@ -585,7 +585,13 @@ class Engine:
         """One word for the status page banner: "protecting", "off" or "attention". Read-only and
         cheap: never runs sshd or builds the full status. Any error means "attention"."""
         try:
-            if self.off_unfinished() or not self.is_activated():
+            if self.off_unfinished():
+                return "off"
+            if self._init_marker() is not None:
+                # A switch-on is waiting for confirmation: rules may be live that nothing on
+                # the page describes yet (first activation or reload alike).
+                return "attention"
+            if not self.is_activated():
                 return "off"
             if self._table_state() is not True or self.needs_repair():
                 return "attention"
@@ -618,8 +624,15 @@ class Engine:
                 nft_file = Path(paths.get("nft", c.nft_path))
                 dns_file = Path(paths.get("dnsmasq", c.dnsmasq_path))
                 pol = self.policy()
-                built = (nft_file.read_text() == compile_nft(pol, c)
-                         and dns_file.read_text() == compile_dnsmasq(pol, c))
+                # Admin settings change only with fw-agent init (rule 36), so compare with the
+                # ones in force: an edit to them alone must not read as "takes effect next change".
+                built_cfg = c
+                if record is not None:
+                    names = ("wan_if", "lan_if", "lan_address", "admin_tcp_ports", "web_port",
+                             "wan_sources", "wan_status_page")
+                    built_cfg = replace(c, **{k: record[k] for k in names if k in record})
+                built = (nft_file.read_text() == compile_nft(pol, built_cfg)
+                         and dns_file.read_text() == compile_dnsmasq(pol, built_cfg))
             except Exception:
                 built = None
         return {
@@ -634,6 +647,7 @@ class Engine:
             "allow_quic": c.allow_quic, "log_blocked": c.log_blocked,
             "chat_can_apply": c.chat_can_apply, "rollback_seconds": c.rollback_seconds,
             "built_matches": built,
+            "init_pending": self._init_marker() is not None,
         }
 
     def policy(self) -> Policy:
