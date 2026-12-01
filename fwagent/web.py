@@ -321,6 +321,63 @@ def render_firewall(st: dict, admin: dict | None = None) -> str:
             + '<div class="note">The AI can\'t change these.</div></section>')
 
 
+def render_settings(view: dict) -> str:
+    """How the gateway is set up, from Engine.settings_view() only. Holds no secrets or file locations."""
+    a = view["admin"]
+    why = view.get("admin_why_not")
+    if view.get("admin_in_force"):
+        admin_note = "In force since the last fw-agent init."
+    elif why == "off":
+        admin_note = "From config.yaml. Not in force: the firewall is off."
+    else:
+        admin_note = "From config.yaml. There is no record of what the firewall was switched on with; run fw-agent init to make one."
+    differs = ("config.yaml has different admin settings that are not in force yet. "
+               "Run fw-agent init on the gateway to switch to them.") if view.get("admin_differs") else ""
+    if why == "off":
+        built_note = "From config.yaml. Not in force: the firewall is off."
+    else:
+        built_note = {True: "Matches the rules that are running.",
+                      False: "config.yaml has been edited; these take effect with the next applied change or fw-agent init."
+                      }.get(view.get("built_matches"), "Could not compare with the rules that are running.")
+
+    def note(text: str) -> str:
+        return f'<div class="note">{escape(text)}</div>' if text else ""
+
+    def card(title: str, notes: str, rows: list[tuple[str, str]]) -> str:
+        dl = "".join(f"<dt>{escape(k)}</dt><dd>{escape(v)}</dd>" for k, v in rows)
+        return f'<section class="card"><div class="head"><h2>{escape(title)}</h2></div>{notes}<dl>{dl}</dl></section>'
+
+    rng = view.get("dhcp_range")
+    devices = view.get("devices") or []
+    device_text = "; ".join(
+        f'{d["name"]} ({d["mac"]}' + (f', fixed address {d["ip"]}' if d.get("ip") else "") + ")" for d in devices
+    ) or "None named, so rules apply to all devices"
+    ports = ", ".join(str(x) for x in a.get("admin_tcp_ports") or [])
+    lan_admin = ("SSH on port " + ports if ports else "SSH") + f" · this status page on port {a.get('web_port')}"
+    src = a.get("wan_sources_plain")
+    yn = lambda b: "Yes" if b else "No"
+    admin_notes = note(admin_note) + note(differs)
+    return (intro("Settings", "How this gateway is set up. The owner sets these in config.yaml on the gateway; "
+                              "the AI can't change them and nor can this page.")
+            + card("Network ports", admin_notes, [
+                ("Internet side (WAN)", str(a.get("wan_if"))), ("Local side (LAN)", str(a.get("lan_if"))),
+                ("Gateway's LAN address", str(a.get("lan_address")))])
+            + card("Addresses and names", note(built_note), [
+                ("Addresses handed out", f"{rng[0]} to {rng[1]}" if rng else "Not handed out"),
+                ("Names are looked up at", ", ".join(str(x) for x in view.get("upstream_dns") or [])),
+                ("Named devices", device_text)])
+            + card("Admin access", admin_notes, [
+                ("From the LAN", lan_admin),
+                ("SSH from the internet side", f"With a key, from {src}" if src else "Off"),
+                ("Status page from the internet side", "On" if a.get("wan_status_page") else "Off")])
+            + card("Behaviour", note(built_note), [
+                ("Unconfirmed changes undo after", f"{view.get('rollback_seconds')} seconds"),
+                ("Chat assistant can apply changes", yn(view.get("chat_can_apply"))
+                 + ". A chat session that is already open keeps the tools it started with."),
+                ("QUIC (UDP 443) for web rules", "Allowed" if view.get("allow_quic") else "Blocked"),
+                ("Blocked traffic is logged", yn(view.get("log_blocked")))]))
+
+
 def render_rule(st: dict, rule_id: str, raw_rules: str) -> str | None:
     r = next((x for x in st["rules"] if x["id"] == rule_id), None)
     if not r:
@@ -582,6 +639,8 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/activity/changes", "/history"):
             body = render_activity_changes(list(reversed(eng.store.history()))[:200])
             return self._send(self._page("Activity", "activity", ACTIVITY_INTRO + activity_tabs("changes") + body))
+        if path == "/settings":
+            return self._send(self._page("Settings", "settings", render_settings(eng.settings_view())))
         if path == "/raw":
             raw = eng.sys.run(["nft", "list", "table", "inet", "fwagent"], check=False, mutating=False)
             return self._send(self._page("Raw rules", "raw", f'<section class="card" style="padding:16px 20px"><h2 style="margin-bottom:10px">Active nftables rules</h2><pre>{escape(raw or "(table not loaded)")}</pre></section>'))

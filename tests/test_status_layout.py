@@ -261,3 +261,61 @@ def test_changes_tab_escapes_history(tmp_path):
     html = render_activity_changes([dict(id="a", time="x", command="<script>c</script>", summary="s",
                                          diff=["<b>d</b>"], status="confirmed", via="<i>v</i>")])
     assert "<script>c" not in html and "<b>d" not in html and "<i>v" not in html and "unknown time" in html
+
+
+from fwagent.web import render_settings
+
+
+def view(**over):
+    base = dict(admin=dict(wan_if="eth0", lan_if="eth1", lan_address="192.168.10.1/24", admin_tcp_ports=[22],
+                           web_port=8080, wan_sources_plain="", wan_status_page=False),
+                admin_in_force=True, admin_why_not=None, admin_differs=False,
+                dhcp_range=("192.168.10.100", "192.168.10.200"), upstream_dns=["1.1.1.1"], devices=[],
+                allow_quic=False, log_blocked=True, chat_can_apply=False, rollback_seconds=60, built_matches=True)
+    return dict(base, **over)
+
+
+def test_settings_page_groups_and_values():
+    html = render_settings(view())
+    order = [html.index(h) for h in ("Network ports", "Addresses and names", "Admin access", "Behaviour")]
+    assert order == sorted(order)
+    for text in ("192.168.10.100 to 192.168.10.200", "60 seconds", "SSH on port 22", "port 8080",
+                 "None named, so rules apply to all devices", "Matches the rules that are running.",
+                 "In force since the last fw-agent init.", "A chat session that is already open keeps the tools it started with."):
+        assert text in html
+
+
+def test_settings_page_says_when_values_are_not_in_force():
+    assert "config.yaml has been edited" in render_settings(view(built_matches=False))
+    assert "Could not compare" in render_settings(view(built_matches=None))
+    assert "different admin settings" in render_settings(view(admin_differs=True))
+    off = render_settings(view(admin_in_force=False, admin_why_not="off", built_matches=None))
+    assert "Not in force: the firewall is off." in off and "In force since" not in off
+    assert "Could not compare" not in off
+    assert "no record" in render_settings(view(admin_in_force=False, admin_why_not="no_record"))
+    assert "In force since" not in render_settings(view(admin_in_force=False, admin_why_not="no_record"))
+
+
+def test_settings_page_wan_and_devices():
+    html = render_settings(view(admin=dict(view()["admin"], wan_sources_plain="any", wan_status_page=True),
+                                devices=[dict(name="tv", mac="aa:bb:cc:dd:ee:ff", ip="192.168.10.7")],
+                                allow_quic=True, chat_can_apply=True, log_blocked=False))
+    for text in ("With a key, from any", "tv", "aa:bb:cc:dd:ee:ff", "192.168.10.7", "Allowed"):
+        assert text in html
+
+
+def test_settings_page_escapes_and_hides(tmp_path):
+    html = render_settings(view(devices=[dict(name="<script>n</script>", mac="<b>m</b>", ip=None)],
+                                upstream_dns=["<i>d</i>"]))
+    assert "<script>n" not in html and "<b>m" not in html and "<i>d" not in html
+    eng = live_engine(tmp_path)
+    eng.config.web_user = "zq-unique-user"
+    assert "zq-unique-user" not in render_settings(eng.settings_view())
+    get = served(tmp_path, wan=True)
+    try:
+        assert get("/settings", auth=None)[0] == 401
+        status, _, body = get("/settings")
+        assert status == 200 and "Admin access" in body
+        assert "pbkdf2" not in body and str(get.eng.config.state_dir) not in body and "SHA-256" not in body
+    finally:
+        get.server.shutdown(); get.server.server_close()
