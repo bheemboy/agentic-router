@@ -141,31 +141,60 @@ NONCE_MARK = "@@FWAGENT-NONCE@@"
 RED = 'style="background:#FEE2E2;color:#991B1B"'
 
 
-def render_overview(st: dict) -> str:
-    wan, lan = st["wan"], st["lan"]
-    pending = ""
+def let_in_rows(st: dict) -> list[tuple[str, str, str]]:
+    """What can start a connection from the internet: (title, detail, mark). Shared with the Firewall page."""
+    rows = [(f'{str(f["protocol"]).upper()} port {f["wan_port"]}',
+             f'anyone on the internet → {f["ip"]} port {f["destination_port"]}', "Open to all")
+            for f in st.get("port_forwards", [])]
+    wa = st.get("wan_admin") or {}
+    if wa.get("ssh_sources"):
+        rows.append(("SSH with a key", f'from {wa["ssh_sources"]} → this gateway', "Set by the owner"))
+    if wa.get("status_page"):
+        rows.append(("This status page", "from the internet side → this gateway", "Set by the owner"))
+    return rows
+
+
+def _needs_a_person(st: dict) -> str:
+    """Today's banners, as rows of one card, most serious first. Empty when nothing needs a person."""
+    items: list[str] = []
+
+    def add(text: str, kind: str = "warn", label: str = "Needs attention") -> None:
+        items.append(f'<div class="row"><span class="pill {kind}">{label}</span><div class="grow">{text}</div></div>')
+
     if st.get("off_unfinished"):
-        pending += f'<div class="banner" {RED}><b>Switch-off not finished.</b> Routing is stopped, but the firewall rules may still be loaded on this machine. Run <span class="mono">fw-agent off</span> on the gateway again.</div>'
+        add('<b>Switch-off not finished.</b> Routing is stopped, but the firewall rules may still be loaded on this machine. Run <span class="mono">fw-agent off</span> on the gateway again.', "no", "Off")
     elif not st.get("activated", True):
-        pending += f'<div class="banner" {RED}><b>The firewall is off.</b> Nothing is being blocked or routed by Agentic Router. Switch it on from the gateway with <span class="mono">fw-agent init</span>.</div>'
+        add('<b>The firewall is off.</b> Nothing is being blocked or routed by Agentic Router. Switch it on from the gateway with <span class="mono">fw-agent init</span>.', "no", "Off")
     elif not st.get("table_loaded", True):
-        pending += f'<div class="banner" {RED}><b>The firewall rules are not loaded right now.</b> Something removed them from the running system. They are reloaded automatically within seconds; if this message stays, run <span class="mono">fw-agent init</span> on the gateway.</div>'
-    if st["pending"]:
-        p = st["pending"]
-        pending += (f'<div class="banner">Change "{escape(str(p.get("summary", "")))}" is applied and waiting for its lockout test. '
-                    f'It will be undone automatically at {_when(p.get("confirm_by"))} unless '
-                    f'<span class="mono">fw-agent confirm {escape(str(p["id"]))}</span> succeeds first.</div>')
+        add('<b>The firewall rules are not loaded right now.</b> Something removed them from the running system. They are reloaded automatically within seconds; if this message stays, run <span class="mono">fw-agent init</span> on the gateway.', "no", "Not loaded")
+    for e in st.get("needs_repair", []):
+        add(f'Undoing "{escape(e["summary"])}" did not fully reach the running firewall. The rules on disk are correct; run <span class="mono">fw-agent repair</span> on the gateway. New changes are blocked until then.', "no", "Repair needed")
     wa = st.get("wan_admin") or {}
     if wa.get("ssh_problem"):
-        pending += f'<div class="banner" {RED}><b>SSH from the WAN side is open, but it is not key-only.</b> {escape(str(wa["ssh_problem"]))}. Fix the SSH server settings on the gateway.</div>'
+        add(f'<b>SSH from the WAN side is open, but it is not key-only.</b> {escape(str(wa["ssh_problem"]))}. Fix the SSH server settings on the gateway.', "no", "Not safe")
+    if st["pending"]:
+        p = st["pending"]
+        add(f'Change "{escape(str(p.get("summary", "")))}" is applied and waiting for its lockout test. '
+            f'It will be undone automatically at {_when(p.get("confirm_by"))} unless '
+            f'<span class="mono">fw-agent confirm {escape(str(p["id"]))}</span> succeeds first.', "warn", "Lockout test")
     if wa.get("config_differs"):
-        pending += '<div class="banner">config.yaml has different admin settings that are not in force yet. Run <span class="mono">fw-agent init</span> on the gateway to switch to them.</div>'
+        add('config.yaml has different admin settings that are not in force yet. Run <span class="mono">fw-agent init</span> on the gateway to switch to them.')
+    for prop in st.get("proposals", []):
+        add(f'Waiting for approval: "{escape(prop["summary"])}" (from {escape(prop.get("via", "?"))}). <a href="/proposal/{escape(prop["id"])}">View</a>')
+    if not items:
+        return ""
+    n = len(items)
+    return (f'<section class="card" style="border-color:#FDE68A"><div class="head"><h2>Needs a person</h2>'
+            f'<span class="sub">{n} item{"s" if n != 1 else ""}</span></div>{"".join(items)}</section>')
+
+
+def render_overview(st: dict) -> str:
+    wan, lan = st["wan"], st["lan"]
+    wa = st.get("wan_admin") or {}
     wan_parts = ([f"SSH with a key from {wa['ssh_sources']}"] if wa.get("ssh_sources") else []) + (["this status page"] if wa.get("status_page") else [])
     wan_note = f' <b>Admin access from the WAN side:</b> {escape("; ".join(wan_parts))}.' if wan_parts else ""
-    for e in st.get("needs_repair", []):
-        pending += f'<div class="banner" style="background:#FEE2E2;color:#991B1B">Undoing "{escape(e["summary"])}" did not fully reach the running firewall. The rules on disk are correct; run <span class="mono">fw-agent repair</span> on the gateway. New changes are blocked until then.</div>'
-    for prop in st.get("proposals", []):
-        pending += f'<div class="banner">Waiting for approval: "{escape(prop["summary"])}" (from {escape(prop.get("via", "?"))}). <a href="/proposal/{escape(prop["id"])}">View</a></div>'
+    pending = _needs_a_person(st)
+    n_rules, learned = len(st["rules"]), sum(r["learned_ips"] for r in st["rules"])
     rules = ""
     for r in st["rules"]:
         badge = '<span class="pill ok">Allowed</span>' if r["enabled"] else '<span class="pill muted-pill">Paused</span>'
@@ -173,8 +202,12 @@ def render_overview(st: dict) -> str:
         extra = f' · {dc} domain{"s" if dc != 1 else ""} · {ips} IP{"s" if ips != 1 else ""} learned' if dc else ""
         rules += f"""<div class="row"><div class="grow"><div style="font-weight:500">{escape(r["title"])}</div>
 <div class="sub">{escape(r["plain"].split(": ", 1)[-1])}{extra}</div></div>{badge}<a href="/rule/{escape(r["id"])}">Details</a></div>"""
-    rules += """<div class="row"><div class="grow"><div style="font-weight:500">Everything else</div>
-<div class="sub">Including outside DNS servers, encrypted DNS (DoH/DoT) and QUIC</div></div><span class="pill no">Blocked</span><a href="/blocked">Activity</a></div>"""
+    let_in = "".join(
+        f'<div class="row"><div class="grow"><div style="font-weight:500">{escape(t)}</div><div class="sub">{escape(d)}</div></div>'
+        f'<span class="pill {"warn" if m == "Open to all" else "muted-pill"}">{escape(m)}</span></div>'
+        for t, d, m in let_in_rows(st)
+    ) or '<div class="row sub">Nothing. No connection can start from the internet.</div>'
+    n_in = len(let_in_rows(st))
     changes = ""
     for c in st["recent_changes"][:5]:
         status = {"confirmed": "", "pending_confirm": " · waiting for confirmation", "rolled_back": " · rolled back"}.get(c["status"], "")
@@ -190,19 +223,20 @@ def render_overview(st: dict) -> str:
 <div class="grow" style="padding:12px 14px;border-radius:10px;background:#F0FDFA;border:1px solid #99F6E4"><div class="sub" style="color:#0F5F58">THIS GATEWAY</div><b style="color:#134E4A">{"Default: block everything" if st.get("activated", True) and st.get("table_loaded", True) else "Not protecting right now"}</b><div class="sub" style="color:#0F5F58">Only the rules below are let through</div></div>
 <div class="grow"><div class="sub">LOCAL NETWORK · LAN</div><b>{escape(lan["name"])} · {st["devices_seen"]} devices</b><div class="sub mono">{escape(st["lan_address"])}</div></div>
 </section>
-<div class="tiles">
-<div class="tile"><span class="sub">Allow rules</span><b>{len(st["rules"])}</b></div>
-<div class="tile"><span class="sub">Blocked since last rule change</span><b>{st["blocked_packets"]:,}</b></div>
-<div class="tile"><span class="sub">IPs learned from DNS</span><b>{sum(r["learned_ips"] for r in st["rules"])}</b></div>
-<div class="tile"><span class="sub">Last change</span><b style="font-size:18px">{_when(st["recent_changes"][0]["time"]) if st["recent_changes"] else "None yet"}</b></div>
-</div>
 <div class="cols">
-<section class="card c3"><div class="head"><h2>What's allowed</h2></div>{rules}
-<div class="note"><b>Always on, the AI can't change these:</b> admin access from the LAN, DNS and DHCP for LAN devices, the gateway's own updates and time sync.{wan_note}</div></section>
+<section class="card c3"><div class="head"><h2>What is open</h2><a href="/firewall">Firewall</a></div>
+<div class="group">Allowed out to the internet <span>{n_rules} rule{"s" if n_rules != 1 else ""} · {learned} address{"es" if learned != 1 else ""} learned</span></div>{rules}
+<div class="group">Let in from the internet <span>{n_in} {"entry" if n_in == 1 else "entries"}</span></div>{let_in}
+<div class="group">Everything else <span>{st["blocked_packets"]:,} blocked since the last change</span></div>
+<div class="row"><div class="grow"><div style="font-weight:500">Everything else</div>
+<div class="sub">Including outside DNS servers, encrypted DNS (DoH/DoT) and QUIC</div></div><span class="pill no">Blocked</span><a href="/activity">Activity</a></div>
+<div class="note"><b>Always on, the AI can't change these:</b> admin access from the LAN, DNS and DHCP for LAN devices, the gateway's own updates and time sync.{wan_note} <a href="/firewall">See the full list</a></div></section>
 <div class="c2">
-<section class="card"><div class="head"><h2>Recent changes</h2><a href="/history">History</a></div>{changes or '<div class="row sub">No changes yet.</div>'}</section>
-<section class="card"><div class="head"><h2>Most blocked, last hour</h2><a href="/blocked">All activity</a></div>{blocks}
+<section class="card"><div class="head"><h2>Recent changes</h2><a href="/activity/changes">All changes</a></div>{changes or '<div class="row sub">No changes yet.</div>'}</section>
+<section class="card"><div class="head"><h2>Most blocked, last hour</h2><a href="/activity">All activity</a></div>{blocks}
 </section>
+<section class="card"><div class="head"><h2>Network</h2><a href="/network">Devices and names</a></div>
+<div class="row sub">{st["devices_seen"]} devices seen · {st["reservation_count"]} fixed addresses · {st["dns_name_count"]} local names</div></section>
 </div></div>"""
 
 

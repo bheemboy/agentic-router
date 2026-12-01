@@ -98,3 +98,48 @@ def test_served_pages_carry_the_pill_and_errors_do_not(tmp_path):
         assert status == 404 and "Needs attention" not in body and "Protecting" not in body
     finally:
         get.server.shutdown(); get.server.server_close()
+
+
+from fwagent.web import render_overview
+
+FWD = dict(op="set_port_forward", protocol="udp", wan_port=5000, ip="192.168.10.10", destination_port=6000)
+NOTHING = "Nothing. No connection can start from the internet."
+
+
+def test_overview_lists_what_is_let_in(tmp_path):
+    eng = live_engine(tmp_path)
+    apply_ok(eng, [NTP])
+    html = render_overview(eng.status())
+    assert NOTHING in html and 'class="tile"' not in html
+    assert "1 rule" in html and "blocked since the last change" in html and "Always on, the AI can't change these" in html
+    assert html.index("Allowed out to the internet") < html.index("Let in from the internet") < html.index("Everything else")
+    apply_ok(eng, [FWD])
+    html = render_overview(eng.status())
+    assert "UDP port 5000" in html and "192.168.10.10 port 6000" in html and "Open to all" in html
+    assert NOTHING not in html
+
+
+def test_overview_counts_wan_admin_as_a_way_in(tmp_path):
+    eng = live_engine(tmp_path)
+    st = eng.status()
+    st["wan_admin"] = dict(st["wan_admin"], ssh_sources="any address", status_page=True)
+    html = render_overview(st)
+    assert NOTHING not in html and "SSH with a key" in html and "Set by the owner" in html
+
+
+def test_overview_escapes_rule_text(tmp_path):
+    st = live_engine(tmp_path).status()
+    st["rules"] = [dict(id="x", title="<script>1</script>", plain="t: <i>p</i>", enabled=True, devices=[],
+                        domain_count=0, domains=[], learned_ips=0, bytes=0, cidrs=[], created_at=None, source="")]
+    html = render_overview(st)
+    assert "<script>1" not in html and "<i>p" not in html
+
+
+def test_needs_a_person_only_when_needed(tmp_path):
+    eng = live_engine(tmp_path)
+    apply_ok(eng, [NTP])
+    assert "Needs a person" not in render_overview(eng.status())
+    eng.propose([FWD], summary="<b>forward</b>", via="chat")
+    html = render_overview(eng.status())
+    assert "Needs a person" in html and "&lt;b&gt;forward&lt;/b&gt;" in html and "<b>forward</b>" not in html
+    assert html.index("Needs a person") < html.index("What is open")
