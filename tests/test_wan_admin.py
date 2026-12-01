@@ -1312,8 +1312,8 @@ def test_lan_diagnostics_requires_existing_page_login(tmp_path):
     try:
         assert get("/lan", auth=None)[0] == 401
         status, _, body = get("/lan")
-        assert status == 200 and "Current lease IP" in body
-        for path, title in (("/dhcp", "Reserved IP"), ("/dns", "Host Overrides"),
+        assert status == 200 and "Current address" in body
+        for path, title in (("/dhcp", "Fixed address"), ("/dns", "Local names"),
                             ("/dns/queries", "Up to 100 queries from the last 15 minutes.")):
             assert get(path, auth=None)[0] == 401
             status, _, body = get(path)

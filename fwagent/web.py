@@ -24,7 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
 from .engine import Engine, EngineError
-from .lan_view import render_dhcp, render_overrides, render_queries
+from .lan_view import render_network, render_queries
 from .policy import PolicyError
 from .services import domain_reason
 
@@ -536,12 +536,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(self._page("Rule", "overview", body) if body else page("Not found", "", "<p>No such rule.</p>"), 200 if body else 404)
         if path in ("/firewall", "/port-forwarding", "/rdp"):
             return self._send(self._page("Firewall", "firewall", render_firewall(eng.status(), firewall_admin(eng.settings_view()))))
-        if path in ("/dhcp", "/lan"):
-            body = render_dhcp(eng.config.dnsmasq_path, eng.lease_file, eng.config.lan_network, eng.config.dhcp_range)
-            return self._send(self._page("DHCP", "dhcp", body))
-        if m := re.fullmatch(r"/dns(?:/lookup/([A-Za-z0-9.-]{1,253}))?", path):
-            body = render_overrides(eng.config.dnsmasq_path, eng.config.lan_ip, m[1])
-            return self._send(self._page("Host Overrides", "dns", body))
+        if m := re.fullmatch(r"/(?:network|dhcp|lan|dns)|/(?:network|dns)/lookup/([A-Za-z0-9.-]{1,253})", path):
+            body = intro("Network", "The devices on the LAN, the addresses they are given and the names they can be reached by.") + render_network(
+                eng.config.dnsmasq_path, eng.lease_file, eng.config.lan_network, eng.config.dhcp_range,
+                eng.config.lan_ip, m[1])
+            return self._send(self._page("Network", "network", body))
         if m := re.fullmatch(r"(?:/dns/queries|/lan)(?:/([0-9a-fA-F:.]{2,45})(?:/(reverse)|/lookup/([A-Za-z0-9.-]{1,253}))?)?", path):
             addr, reverse, name = m.groups()
             if addr:

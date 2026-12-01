@@ -192,3 +192,46 @@ def test_firewall_always_on_states_ports_only_when_in_force(tmp_path):
     assert view["admin_in_force"]
     html = render_firewall(eng.status(), firewall_admin(view))
     assert "SSH on port 2222 and this status page on port 8765, from the LAN." in html
+
+
+from datetime import datetime
+from unittest.mock import patch
+
+
+def test_network_page_content(tmp_path):
+    from fwagent.lan_view import render_network
+    conf, leases = tmp_path / "conf", tmp_path / "leases"
+    conf.write_text("dhcp-host=00:11:22:33:44:55,192.168.10.120,client-a\nhost-record=client-a,192.168.10.120\n")
+    leases.write_text("1 00:11:22:33:44:55 192.168.10.120 client-a *\n")
+    html = render_network(conf, leases, "192.168.10.0/24", ("192.168.10.100", "192.168.10.200"),
+                          "192.168.10.1", now=datetime(2026, 11, 29, 12))
+    for text in ("Devices", "Local names", "Fixed address", "Hardware address", "Addresses handed out",
+                 'href="/activity/dns/192.168.10.120"', 'href="/network/lookup/client-a"'):
+        assert text in html
+    assert "Host Overrides" not in html and "Reserved IP" not in html and 'href="/dns/' not in html and 'href="/dhcp' not in html
+    with patch("fwagent.lan_view.lookup", return_value=("Answered", ["192.168.10.120"])) as check:
+        render_network(conf, leases, "192.168.10.0/24", None, "192.168.10.1", hostname="client-a")
+        check.assert_called_once_with("client-a", "192.168.10.1")
+
+
+def test_network_page_escapes_device_names_and_marks_temporary(tmp_path):
+    from fwagent.lan_view import render_network
+    conf, leases = tmp_path / "conf", tmp_path / "leases"
+    conf.touch()
+    leases.write_text("9999999999 aa:bb:cc:dd:ee:ff 192.168.10.122 <script>x</script> *\n")
+    html = render_network(conf, leases, "192.168.10.0/24", None, "192.168.10.1", now=datetime(2026, 11, 29, 12))
+    assert "<script>x" not in html and "Temporary" in html and "Addresses are not handed out" in html
+
+
+def test_network_addresses_old_and_new(tmp_path):
+    get = served(tmp_path)
+    try:
+        for path in ("/network", "/dhcp", "/lan", "/dns"):
+            assert get(path, auth=None)[0] == 401
+            status, _, body = get(path)
+            assert status == 200 and "Local names" in body and "Devices" in body
+            assert "The devices on the LAN, the addresses they are given" in body
+        assert get("/network/lookup/bad_name!")[0] == 404
+        assert get("/dns/lookup/" + "a" * 300)[0] == 404
+    finally:
+        get.server.shutdown(); get.server.server_close()

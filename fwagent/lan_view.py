@@ -141,35 +141,30 @@ def dns_tabs(active):
     return '<div class="dns-tabs" aria-label="DNS views">' + "".join(links) + '</div>'
 
 
-def render_dhcp(conf, leases, network, pool, now=None):
+def render_network(conf, leases, network, pool, server, hostname=None, now=None):
     warnings = []
-    devices, _ = configured_hosts(conf, warnings)
-    current = current_leases(leases, now or datetime.now(), warnings)
+    now = now or datetime.now()
+    devices, records = configured_hosts(conf, warnings)
+    current = current_leases(leases, now, warnings)
     rows = []
     for mac in sorted(devices.keys() | current.keys()):
-        configured, reserved = devices.get(mac, ("", None))
+        configured, fixed = devices.get(mac, ("", None))
         addr, reported, expiry = current.get(mac, (None, "", "—"))
         name = configured or (reported if reported != "*" else "")
-        link = f'<a href="/dns/queries/{addr}">{addr}</a>' if addr else "—"
-        if addr and reserved and addr != reserved:
-            link += '<div class="sub">Differs from reservation</div>'
-        reserved_link = f'<a href="/dns/queries/{reserved}">{reserved}</a>' if reserved else "—"
-        rows.append(f'<tr><td>{escape(name or "—")}</td><td>{mac}</td><td>{reserved_link}</td>'
-                    f'<td>{link}</td><td>{expiry}</td></tr>')
-    pool_label = " – ".join(pool) if pool else "Disabled"
-    return (notices(warnings) + '<section class="card"><div class="head"><h2>DHCP</h2>'
-            '<a href="/dhcp">Refresh</a></div>'
-            + f'<p>LAN {escape(network)} · DHCP pool {escape(pool_label)}</p>'
-            + '<table><tr><th>Hostname</th><th>MAC address</th><th>Reserved IP</th>'
-              '<th>Current lease IP</th><th>Lease expires</th></tr>'
-            + "".join(rows) + '</table>' + ('' if rows else '<p>No reservations or current leases.</p>')
-            + '</section>')
-
-
-def render_overrides(conf, server, hostname=None, now=None):
-    warnings = []
-    _, records = configured_hosts(conf, warnings)
-    rows = []
+        link = "—"
+        if addr:
+            link = f'<a href="/activity/dns/{escape(addr)}">{escape(addr)}</a>'
+            if fixed and addr == fixed:
+                link += '<div class="sub">Fixed</div>'
+            elif fixed:
+                link += '<div class="sub">Differs from the fixed address</div>'
+            else:
+                link += '<div class="sub">Temporary</div>'
+        fixed_link = f'<a href="/activity/dns/{escape(fixed)}">{escape(fixed)}</a>' if fixed else "—"
+        rows.append(f'<tr><td>{escape(name or "—")}</td><td>{escape(mac)}</td><td>{fixed_link}</td>'
+                    f'<td>{link}</td><td>{escape(expiry)}</td></tr>')
+    sub = (f"Addresses handed out: {pool[0]} to {pool[1]}" if pool else "Addresses are not handed out")
+    name_rows = []
     for name, addr in sorted(records.items()):
         answer = "—"
         if hostname == name:
@@ -177,13 +172,19 @@ def render_overrides(conf, server, hostname=None, now=None):
             answer = escape(", ".join(addresses) or status)
             if addresses and set(addresses) != {addr}:
                 answer += " (differs from configured IP)"
-            answer += (now or datetime.now()).strftime(" · %H:%M:%S")
-        rows.append(f'<tr><td>{escape(name)}</td><td><a href="/dns/queries/{addr}">{addr}</a></td><td>{answer}</td>'
-                    f'<td><a href="/dns/lookup/{name}">Lookup</a></td></tr>')
-    return (dns_tabs("Host Overrides") + notices(warnings) + '<section class="card"><div class="head">'
-            '<h2>Host Overrides</h2></div><table><tr><th>Hostname</th><th>Configured IP</th>'
-            '<th>Lookup result</th><th></th></tr>' + "".join(rows) + '</table>'
-            + ('' if rows else '<p>No host overrides.</p>') + '</section>')
+            answer += escape(now.strftime(" · %H:%M:%S"))
+        name_rows.append(f'<tr><td>{escape(name)}</td><td><a href="/activity/dns/{escape(addr)}">{escape(addr)}</a></td>'
+                         f'<td>{answer}</td><td><a href="/network/lookup/{escape(name)}">Look it up</a></td></tr>')
+    return (notices(warnings)
+            + '<section class="card"><div class="head"><h2>Devices</h2></div>'
+            + f'<p class="sub">{escape(sub)}</p>'
+            + '<table><tr><th>Name</th><th>Hardware address</th><th>Fixed address</th>'
+              '<th>Current address</th><th>Address kept until</th></tr>'
+            + "".join(rows) + '</table>' + ('' if rows else '<p>No fixed addresses or current devices.</p>')
+            + '</section>'
+            + '<section class="card"><div class="head"><h2>Local names</h2></div>'
+              '<table><tr><th>Name</th><th>Points to</th><th>Look-up result</th><th></th></tr>'
+            + "".join(name_rows) + '</table>' + ('' if name_rows else '<p>No local names.</p>') + '</section>')
 
 
 def render_queries(conf, leases, log, server, selected="", hostname="", reverse=False, now=None):
