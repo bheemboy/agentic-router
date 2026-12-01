@@ -1,4 +1,6 @@
 import json
+from fwagent.web import page
+from test_wan_admin import page as served
 from test_review_fixes import live_engine, apply_ok, NTP
 
 
@@ -66,3 +68,33 @@ def test_status_counts_lan_records(tmp_path):
     apply_ok(eng, [dict(op="set_dns", hostname="printer", ip="192.168.10.9")])
     st = eng.status()
     assert st["dns_name_count"] == 1 and st["reservation_count"] == 0
+
+
+def test_menu_order_and_hints():
+    html = page("Overview", "overview", "", state="protecting")
+    order = [html.index(f'href="{h}"') for h in ("/", "/firewall", "/network", "/activity", "/settings", "/raw")]
+    assert order == sorted(order)
+    assert "Is it working?" in html and "How it is set up" in html and "View only" in html
+    assert "/blocked" not in html and "/dhcp" not in html and "/history" not in html
+
+
+def test_pill_text_per_state():
+    assert ">Protecting<" in page("t", "", "", state="protecting")
+    assert ">Off<" in page("t", "", "", state="off")
+    assert ">Needs attention<" in page("t", "", "", state="attention")
+    assert "Protecting" not in page("t", "", "")
+
+
+def test_intro_escapes():
+    from fwagent.web import intro
+    assert intro("<a>", "b&c") == '<div class="intro"><h1>&lt;a&gt;</h1><p>b&amp;c</p></div>'
+
+
+def test_served_pages_carry_the_pill_and_errors_do_not(tmp_path):
+    get = served(tmp_path, table=False)
+    try:
+        assert ">Needs attention<" in get("/raw")[2]
+        status, _, body = get("/nope")
+        assert status == 404 and "Needs attention" not in body and "Protecting" not in body
+    finally:
+        get.server.shutdown(); get.server.server_close()

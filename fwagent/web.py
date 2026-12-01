@@ -58,6 +58,12 @@ header{display:flex;flex-wrap:wrap;align-items:center;gap:16px;padding:14px 28px
 .wrap{display:flex;flex-wrap:wrap;gap:24px;padding:24px 28px;max-width:1400px;margin:0 auto}
 nav{flex:1 1 180px;max-width:220px;display:flex;flex-direction:column;gap:4px}
 nav a{padding:10px 12px;border-radius:8px;color:#374151}nav a.on{background:#E6F4F1;color:#0F5F58;font-weight:500}
+nav a small{display:block;font-size:12px;color:#6B7280;font-weight:400}
+.intro{margin:0}.intro h1{margin:0;font-size:22px;font-weight:600}.intro p{margin:2px 0 0;color:#4B5563}
+.group{font-size:12px;font-weight:600;letter-spacing:.04em;color:#4B5563;text-transform:uppercase;padding:14px 0 8px;border-top:1px solid #F0F1F3;display:flex;justify-content:space-between}
+.group:first-of-type{border-top:0}.group span{font-weight:400;text-transform:none;letter-spacing:0}
+.tabs{display:flex;gap:20px;border-bottom:1px solid #D1D5DB}.tabs a{padding:8px 0}.tabs [aria-current]{border-bottom:3px solid #0F766E;font-weight:600}
+dl{display:grid;grid-template-columns:minmax(140px,220px) 1fr;margin:0}dt,dd{margin:0;padding:10px 12px 10px 0;border-top:1px solid #F0F1F3}dt{color:#4B5563}
 .dns-tabs{display:flex;gap:20px;border-bottom:1px solid #D1D5DB}.dns-tabs a{padding:8px 0}.dns-tabs [aria-current]{border-bottom:3px solid #0F766E;font-weight:600}
 main{flex:999 1 560px;min-width:0;display:flex;flex-direction:column;gap:20px}
 .card{background:#fff;border:1px solid #E5E7EB;border-radius:12px;padding:6px 20px 12px}
@@ -97,21 +103,35 @@ def _when(iso: str | None) -> str:
         return "unknown time"
 
 
-def page(title: str, active: str, body: str, refresh: bool = False, script: str = "") -> str:
+MENU = (
+    ("overview", "/", "Overview", "Is it working?"),
+    ("firewall", "/firewall", "Firewall", "What is open"),
+    ("network", "/network", "Network", "Devices and names"),
+    ("activity", "/activity", "Activity", "What happened"),
+    ("settings", "/settings", "Settings", "How it is set up"),
+    ("raw", "/raw", "Raw rules", "For the curious"),
+)
+PILLS = {"protecting": ("ok", "Protecting"), "off": ("no", "Off"), "attention": ("warn", "Needs attention")}
+
+
+def intro(heading: str, sentence: str) -> str:
+    return f'<div class="intro"><h1>{escape(heading)}</h1><p>{escape(sentence)}</p></div>'
+
+
+def page(title: str, active: str, body: str, refresh: bool = False, script: str = "", state: str | None = None) -> str:
     """`script` is trusted code written in this file only; it runs under a per-response nonce."""
     nav = "".join(
-        f'<a href="{href}" class="{"on" if key == active else ""}">{label}</a>'
-        for key, href, label in (
-            ("overview", "/", "Overview"), ("blocked", "/blocked", "Blocked activity"),
-            ("forwards", "/port-forwarding", "Port Forwarding"), ("dhcp", "/dhcp", "DHCP"), ("dns", "/dns", "DNS"), ("history", "/history", "Change history"), ("raw", "/raw", "Raw rules"),
-        )
+        f'<a href="{href}" class="{"on" if key == active else ""}">{label}<small>{hint}</small></a>'
+        for key, href, label, hint in MENU
     )
     meta = '<meta http-equiv="refresh" content="30">' if refresh else ""
     host = escape(os.uname().nodename)
     js = f'<script nonce="{NONCE_MARK}">{script}</script>' if script else ""
+    cls, text = PILLS.get(state, ("", ""))
+    pill = f'<span class="pill {cls}">{text}</span>' if text else ""
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 {meta}<title>{escape(title)} · Agentic Router · {host}</title><style>{CSS}</style></head><body>
-<header>{SHIELD}<span class="brand">Agentic Router</span><span class="host mono">{host}</span><span style="flex:1"></span></header>
+<header>{SHIELD}<span class="brand">Agentic Router</span><span class="host mono">{host}</span><span style="flex:1"></span>{pill}<span class="sub">View only</span></header>
 <div class="wrap"><nav aria-label="Sections">{nav}
 </nav>
 <main>{body}</main></div>{js}</body></html>"""
@@ -413,14 +433,17 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:  # never a traceback or a dropped connection
             self._error(RuntimeError(f"Unexpected problem ({type(e).__name__}). See `fw-agent status` on the gateway."), 500)
 
+    def _page(self, title: str, active: str, body: str, **kw) -> str:
+        return page(title, active, body, state=self.engine.page_state(), **kw)
+
     def _get(self, path: str) -> None:
         eng = self.engine
         if path == "/":
-            return self._send(page("Overview", "overview", render_overview(eng.status()), refresh=True))
+            return self._send(self._page("Overview", "overview", render_overview(eng.status()), refresh=True))
         if m := re.fullmatch(r"/rule/([a-z0-9\-]{1,41})", path):
             raw = eng.sys.run(["nft", "list", "table", "inet", "fwagent"], check=False, mutating=False)
             body = render_rule(eng.status(), m.group(1), raw)
-            return self._send(page("Rule", "overview", body) if body else page("Not found", "", "<p>No such rule.</p>"), 200 if body else 404)
+            return self._send(self._page("Rule", "overview", body) if body else page("Not found", "", "<p>No such rule.</p>"), 200 if body else 404)
         if path in ("/port-forwarding", "/rdp"):
             forwards = eng.policy().port_forwards
             rows = "".join(f"<tr><td>{proto.upper()}</td><td>{port}</td><td>{escape(target.ip)}</td>"
@@ -430,13 +453,13 @@ class Handler(BaseHTTPRequestHandler):
                     '<p>Configured forwards from any source reaching the WAN interface.</p>'
                     '<table><tr><th>Protocol</th><th>WAN port</th><th>LAN IP</th><th>Destination port</th></tr>'
                     + rows + '</table>' + ('' if rows else '<p>No port forwards configured.</p>') + '</section>')
-            return self._send(page("Port Forwarding", "forwards", body))
+            return self._send(self._page("Port Forwarding", "forwards", body))
         if path in ("/dhcp", "/lan"):
             body = render_dhcp(eng.config.dnsmasq_path, eng.lease_file, eng.config.lan_network, eng.config.dhcp_range)
-            return self._send(page("DHCP", "dhcp", body))
+            return self._send(self._page("DHCP", "dhcp", body))
         if m := re.fullmatch(r"/dns(?:/lookup/([A-Za-z0-9.-]{1,253}))?", path):
             body = render_overrides(eng.config.dnsmasq_path, eng.config.lan_ip, m[1])
-            return self._send(page("Host Overrides", "dns", body))
+            return self._send(self._page("Host Overrides", "dns", body))
         if m := re.fullmatch(r"(?:/dns/queries|/lan)(?:/([0-9a-fA-F:.]{2,45})(?:/(reverse)|/lookup/([A-Za-z0-9.-]{1,253}))?)?", path):
             addr, reverse, name = m.groups()
             if addr:
@@ -446,11 +469,11 @@ class Handler(BaseHTTPRequestHandler):
                     return self._plain(404, "Invalid client address")
             body = render_queries(eng.config.dnsmasq_path, eng.lease_file, eng.dns_log, eng.config.lan_ip,
                                   selected=addr, hostname=name, reverse=bool(reverse))
-            return self._send(page("Recent Queries", "dns", body))
+            return self._send(self._page("Recent Queries", "dns", body))
         if path == "/blocked":
             blocks = eng.recent_blocks(since="-24h", top=50)
             rows = "".join(f'<tr><td>{escape(b["device"])}</td><td class="mono">{escape(b["destination"])}</td><td>{b["count"]}</td></tr>' for b in blocks)
-            return self._send(page("Blocked", "blocked", f'<section class="card"><div class="head"><h2>Blocked, last 24 hours</h2></div><table><tr><th>Device</th><th>Tried to reach</th><th>Times</th></tr>{rows}</table></section>'))
+            return self._send(self._page("Blocked", "blocked", f'<section class="card"><div class="head"><h2>Blocked, last 24 hours</h2></div><table><tr><th>Device</th><th>Tried to reach</th><th>Times</th></tr>{rows}</table></section>'))
         if path == "/history":
             rows = ""
             for e in list(reversed(eng.store.history()))[:200]:
@@ -458,17 +481,17 @@ class Handler(BaseHTTPRequestHandler):
                 rows += (f'<tr><td>{_when(e.get("time"))}</td><td>"{escape(str(e.get("command") or e.get("summary", "")))}"'
                          f'<div class="sub" style="white-space:pre-wrap">{diff}</div></td>'
                          f'<td>{escape(str(e["status"]).replace("_", " "))}</td><td>{escape(str(e.get("via", "")))}</td></tr>')
-            return self._send(page("History", "history", f'<section class="card"><div class="head"><h2>Change history</h2></div><table><tr><th>When</th><th>Change</th><th>Status</th><th>Via</th></tr>{rows}</table></section>'))
+            return self._send(self._page("History", "history", f'<section class="card"><div class="head"><h2>Change history</h2></div><table><tr><th>When</th><th>Change</th><th>Status</th><th>Via</th></tr>{rows}</table></section>'))
         if path == "/raw":
             raw = eng.sys.run(["nft", "list", "table", "inet", "fwagent"], check=False, mutating=False)
-            return self._send(page("Raw rules", "raw", f'<section class="card" style="padding:16px 20px"><h2 style="margin-bottom:10px">Active nftables rules</h2><pre>{escape(raw or "(table not loaded)")}</pre></section>'))
+            return self._send(self._page("Raw rules", "raw", f'<section class="card" style="padding:16px 20px"><h2 style="margin-bottom:10px">Active nftables rules</h2><pre>{escape(raw or "(table not loaded)")}</pre></section>'))
         if m := re.fullmatch(r"/proposal/([a-f0-9]{8,32})", path):
             try:
                 prop = eng.store.load_proposal(m.group(1))
             except PolicyError:
                 return self._send(page("Not found", "", "<p>No such proposal.</p>"), 404)
             is_open = any(p["id"] == prop["id"] for p in eng.open_proposals())
-            return self._send(page("Proposed change", "overview", render_proposal(prop, is_open)))
+            return self._send(self._page("Proposed change", "overview", render_proposal(prop, is_open)))
         self._send(page("Not found", "", "<p>Not found.</p>"), 404)
 
 
