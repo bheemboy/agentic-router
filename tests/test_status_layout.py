@@ -143,3 +143,37 @@ def test_needs_a_person_only_when_needed(tmp_path):
     html = render_overview(eng.status())
     assert "Needs a person" in html and "&lt;b&gt;forward&lt;/b&gt;" in html and "<b>forward</b>" not in html
     assert html.index("Needs a person") < html.index("What is open")
+
+
+def test_firewall_page_and_its_old_addresses(tmp_path):
+    get = served(tmp_path)
+    try:
+        get.eng.config.lan_address = "192.168.10.1/24"   # the fixture's LAN is 127.0.0.1/8
+        apply_ok(get.eng, [FWD])
+        for path in ("/firewall", "/port-forwarding", "/rdp"):
+            assert get(path, auth=None)[0] == 401
+            status, _, body = get(path)
+            assert status == 200 and "Let in from the internet" in body and "Always on" in body
+            assert "is passed to 192.168.10.10 on port 6000" in body
+    finally:
+        get.server.shutdown(); get.server.server_close()
+
+
+def test_firewall_page_escapes_rule_text(tmp_path):
+    from fwagent.web import render_firewall
+    eng = live_engine(tmp_path)
+    st = eng.status()
+    st["rules"] = [dict(id="x", title="<script>1</script>", plain="<i>p</i>", enabled=True, devices=["<u>d</u>"],
+                        domain_count=0, domains=[], learned_ips=0, bytes=0, cidrs=[], created_at=None, source="")]
+    html = render_firewall(st)
+    assert "<script>1" not in html and "<i>p" not in html and "<u>d" not in html
+
+
+def test_firewall_page_escapes_let_in_values(tmp_path):
+    from fwagent.web import render_firewall
+    st = live_engine(tmp_path).status()
+    st["wan_admin"] = dict(st.get("wan_admin") or {}, ssh_sources="<img src=x>", status_page=True)
+    st["port_forwards"] = [dict(protocol="tcp", wan_port=1, ip="<b>9</b>", destination_port=2)]
+    html = render_firewall(st, dict(admin_tcp_ports=[22], web_port="<s>"))
+    assert "<img" not in html and "<b>9" not in html and "<s>" not in html
+    assert "&lt;img" in html

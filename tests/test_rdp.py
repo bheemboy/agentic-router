@@ -59,7 +59,7 @@ def test_chat_and_website_show_configured_forwards(tmp_path):
         assert "rdp_forwards" in str(reply) and "192.168.10.10" in str(reply)
         assert get("/rdp", auth=None)[0] == 401
         status, _, body = get("/rdp")
-        assert status == 200 and "<td>3390</td><td>192.168.10.10</td><td>3389</td>" in body
+        assert status == 200 and "TCP port 3390" in body and "192.168.10.10 on port 3389" in body
         get.eng.sys.log.clear()
         apply_ok(get.eng, [forward(3390, "192.168.10.11")])
         assert ["conntrack", "-F"] not in get.eng.sys.log

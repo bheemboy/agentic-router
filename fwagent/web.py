@@ -240,6 +240,57 @@ def render_overview(st: dict) -> str:
 </div></div>"""
 
 
+def render_firewall(st: dict, admin: dict | None = None) -> str:
+    """Everything that is let through. `admin` is Engine.settings_view()["admin"] (ports in force)."""
+    rule_rows = ""
+    for r in st["rules"]:
+        desc = r["plain"].split(": ", 1)[-1]
+        if " → " in desc:
+            desc = desc.split(" → ", 1)[1]
+        where, sep, how = desc.rpartition(" on ")
+        if not sep:
+            where, how = desc, ""
+        who = ", ".join(r["devices"]) or "All devices"
+        paused = "" if r["enabled"] else ' <span class="pill muted-pill">Paused</span>'
+        rule_rows += (f'<tr><td>{escape(r["title"])}{paused}</td><td>{escape(who)}</td><td>{escape(where)}</td>'
+                      f'<td>{escape(how)}</td><td>{_fmt_bytes(r["bytes"])}</td>'
+                      f'<td><a href="/rule/{escape(r["id"])}">Details</a></td></tr>')
+    rules = (f'<div style="overflow-x:auto"><table><tr><th>Rule</th><th>Who</th><th>Where to</th><th>How</th><th>Used</th><th></th></tr>'
+             f'{rule_rows}</table></div>') if rule_rows else '<div class="row sub">No outbound rules. Everything to the internet is blocked.</div>'
+    forwards = st.get("port_forwards", [])
+    in_rows = ""
+    for f in forwards:
+        proto, wport, ip, dport = str(f["protocol"]).upper(), f["wan_port"], f["ip"], f["destination_port"]
+        in_rows += (f'<tr><td>{escape(f"{proto} port {wport}")}</td><td>{escape(f"{ip} port {dport}")}</td><td>Anyone on the internet</td>'
+                    f'<td>{escape(f"Anything on the internet that reaches this gateway on {proto} port {wport} is passed to {ip} on port {dport}.")}</td></tr>')
+    for title, detail, _mark in let_in_rows(st)[len(forwards):]:
+        in_rows += (f'<tr><td>{escape(title)}</td><td>This gateway</td><td>{escape(detail)}</td>'
+                    f'<td>Set by the owner in config.yaml, not by the AI.</td></tr>')
+    let_in = (f'<div style="overflow-x:auto"><table><tr><th>Arrives on</th><th>Goes to</th><th>Who can connect</th><th>In plain English</th></tr>'
+              f'{in_rows}</table></div>') if in_rows else '<div class="row sub">Nothing. No connection can start from the internet.</div>'
+    admin = admin or {}
+    ports = ", ".join(str(x) for x in admin.get("admin_tcp_ports") or [])
+    web = admin.get("web_port")
+    lan_admin = ("SSH on port " + ports if ports else "SSH") + (f" and this status page on port {web}" if web else "") + ", from the LAN."
+    wa = st.get("wan_admin") or {}
+    wan_parts = ([f"SSH with a key from {wa['ssh_sources']}"] if wa.get("ssh_sources") else []) + (["this status page"] if wa.get("status_page") else [])
+    wan_text = "; ".join(wan_parts) if wan_parts else "Off"
+    always = [
+        ("Admin access from the LAN", lan_admin),
+        ("DNS and DHCP for LAN devices", "The gateway answers DNS and hands out addresses on the LAN."),
+        ("The gateway's own traffic", "The gateway's own updates and time sync."),
+        ("Admin access from the internet side", wan_text),
+    ]
+    always_rows = "".join(
+        f'<div class="row"><div class="grow"><div style="font-weight:500">{escape(t)}</div><div class="sub">{escape(d)}</div></div></div>'
+        for t, d in always)
+    return (intro("Firewall", "Everything that is let through. Anything not on this page is blocked.")
+            + f'<section class="card"><div class="head"><h2>Allowed out to the internet</h2></div>{rules}</section>'
+            + f'<section class="card"><div class="head"><h2>Let in from the internet</h2></div>{let_in}</section>'
+            + f'<section class="card"><div class="head"><h2>Always on</h2><a href="/settings">Settings</a></div>{always_rows}'
+            + '<div class="note">The AI can\'t change these.</div></section>')
+
+
 def render_rule(st: dict, rule_id: str, raw_rules: str) -> str | None:
     r = next((x for x in st["rules"] if x["id"] == rule_id), None)
     if not r:
@@ -250,7 +301,7 @@ def render_rule(st: dict, rule_id: str, raw_rules: str) -> str | None:
     dom_table = f'<section class="card"><div class="head"><h2>Domains in this rule</h2><span class="sub">{r["learned_ips"]} IPs learned · subdomains included</span></div><div style="overflow-x:auto"><table><tr><th>Domain</th><th>Why it\'s needed</th></tr>{rows}</table></div></section>' if rows else ""
     nets = f'<section class="card" style="padding:16px 20px"><h2>Addresses</h2><div class="mono">{escape(", ".join(r["cidrs"]))}</div></section>' if r["cidrs"] else ""
     mine = "\n".join(l for l in raw_rules.splitlines() if f"fwagent:{rule_id}\"" in l or f"r_{rule_id.replace('-', '_')}_" in l)
-    return f"""<a href="/">← Back to overview</a>
+    return f"""<a href="/firewall">← Back to Firewall</a>
 <div><h1 style="margin:0;font-size:24px;font-weight:600">{escape(r["title"])}</h1>
 <div class="sub">Added {_when(r["created_at"])}{(' from "' + escape(r["source"]) + '"') if r["source"] else ""}</div></div>
 <section class="card" style="padding:16px 20px"><h2 style="margin-bottom:8px">In plain English</h2><p style="margin:0">{escape(r["plain"])}</p></section>
@@ -478,16 +529,8 @@ class Handler(BaseHTTPRequestHandler):
             raw = eng.sys.run(["nft", "list", "table", "inet", "fwagent"], check=False, mutating=False)
             body = render_rule(eng.status(), m.group(1), raw)
             return self._send(self._page("Rule", "overview", body) if body else page("Not found", "", "<p>No such rule.</p>"), 200 if body else 404)
-        if path in ("/port-forwarding", "/rdp"):
-            forwards = eng.policy().port_forwards
-            rows = "".join(f"<tr><td>{proto.upper()}</td><td>{port}</td><td>{escape(target.ip)}</td>"
-                           f"<td>{target.destination_port}</td></tr>"
-                           for (proto, port), target in sorted(forwards.items()))
-            body = ('<section class="card"><div class="head"><h2>Port Forwarding</h2></div>'
-                    '<p>Configured forwards from any source reaching the WAN interface.</p>'
-                    '<table><tr><th>Protocol</th><th>WAN port</th><th>LAN IP</th><th>Destination port</th></tr>'
-                    + rows + '</table>' + ('' if rows else '<p>No port forwards configured.</p>') + '</section>')
-            return self._send(self._page("Port Forwarding", "forwards", body))
+        if path in ("/firewall", "/port-forwarding", "/rdp"):
+            return self._send(self._page("Firewall", "firewall", render_firewall(eng.status(), eng.settings_view()["admin"])))
         if path in ("/dhcp", "/lan"):
             body = render_dhcp(eng.config.dnsmasq_path, eng.lease_file, eng.config.lan_network, eng.config.dhcp_range)
             return self._send(self._page("DHCP", "dhcp", body))

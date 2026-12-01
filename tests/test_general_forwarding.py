@@ -46,8 +46,8 @@ def test_forwarding_via_chat_and_browser(tmp_path):
         applied = apply_ok(eng, ops)
         assert get("/port-forwarding", auth=None)[0] == 401
         status, _, body = get("/port-forwarding")
-        assert status == 200 and "Port Forwarding" in body and "RDP" not in body
-        assert "<td>UDP</td><td>9000</td><td>192.168.10.10</td><td>8888</td>" in body
+        assert status == 200 and "Let in from the internet" in body and "RDP" not in body
+        assert "UDP port 9000" in body and "192.168.10.10 on port 8888" in body
         assert len(eng.status()["port_forwards"]) == 2
         eng.sys.log.clear()
         apply_ok(eng, [dict(op="remove_port_forward", protocol="udp", wan_port=9000)])
