@@ -240,6 +240,11 @@ def render_overview(st: dict) -> str:
 </div></div>"""
 
 
+def firewall_admin(view: dict) -> dict | None:
+    """The admin ports to state as fact: only those recorded when the firewall was switched on."""
+    return view.get("admin") if view.get("admin_in_force") else None
+
+
 def render_firewall(st: dict, admin: dict | None = None) -> str:
     """Everything that is let through. `admin` is Engine.settings_view()["admin"] (ports in force)."""
     rule_rows = ""
@@ -530,7 +535,7 @@ class Handler(BaseHTTPRequestHandler):
             body = render_rule(eng.status(), m.group(1), raw)
             return self._send(self._page("Rule", "overview", body) if body else page("Not found", "", "<p>No such rule.</p>"), 200 if body else 404)
         if path in ("/firewall", "/port-forwarding", "/rdp"):
-            return self._send(self._page("Firewall", "firewall", render_firewall(eng.status(), eng.settings_view()["admin"])))
+            return self._send(self._page("Firewall", "firewall", render_firewall(eng.status(), firewall_admin(eng.settings_view()))))
         if path in ("/dhcp", "/lan"):
             body = render_dhcp(eng.config.dnsmasq_path, eng.lease_file, eng.config.lan_network, eng.config.dhcp_range)
             return self._send(self._page("DHCP", "dhcp", body))

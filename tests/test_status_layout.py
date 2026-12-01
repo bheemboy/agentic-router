@@ -177,3 +177,18 @@ def test_firewall_page_escapes_let_in_values(tmp_path):
     html = render_firewall(st, dict(admin_tcp_ports=[22], web_port="<s>"))
     assert "<img" not in html and "<b>9" not in html and "<s>" not in html
     assert "&lt;img" in html
+
+
+def test_firewall_always_on_states_ports_only_when_in_force(tmp_path):
+    from fwagent.web import render_firewall, firewall_admin
+    eng = live_engine(tmp_path)                        # marker is "x": no record
+    view = eng.settings_view()
+    assert not view["admin_in_force"]
+    html = render_firewall(eng.status(), firewall_admin(view))
+    assert "SSH on port" not in html and "status page on port" not in html
+    record = dict(eng._admin_settings(), admin_tcp_ports=[2222], web_port=8765)
+    (eng.store.dir / "init-confirmed").write_text(json.dumps({"admin": record}))
+    view = eng.settings_view()
+    assert view["admin_in_force"]
+    html = render_firewall(eng.status(), firewall_admin(view))
+    assert "SSH on port 2222 and this status page on port 8765, from the LAN." in html
