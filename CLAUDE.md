@@ -27,8 +27,8 @@ fwagent/
   nl.py           plain English -> change, via the Anthropic API (CLI path only)
   cli.py          `fw-agent` entry point
   mcp_server.py   MCP stdio server (chat path; the connected assistant translates the request)
-  web.py          view-only status page: LAN, optionally WAN (stdlib http.server, basic auth)
-  lan_view.py     read-only DHCP lease and DNS diagnostics for the status page and chat
+  web.py          view-only status page, six pages (Overview, Firewall, Network, Activity, Settings, Raw rules); LAN, optionally WAN (stdlib http.server, basic auth)
+  lan_view.py     read-only DHCP lease and DNS diagnostics: the Network page and DNS lookups tab, and chat
 deploy/           systemd units (boot, web, hourly refresh), CLI wrapper, logrotate
 install.sh        Debian/Ubuntu installer
 tests/            pytest suite (no root needed; uses System(dry_run=True))
@@ -39,6 +39,7 @@ tests/            pytest suite (no root needed; uses System(dry_run=True))
   test_lan_view.py            lease and DNS diagnostics
   test_general_forwarding.py  TCP/UDP port forwards
   test_rdp.py                 older RDP forwards still load and show as TCP forwards
+  test_status_layout.py       the six-page layout, old addresses, Settings
 config.example.yaml  starting point for /etc/fwagent/config.yaml
 ```
 `engine.py` is by far the largest module (about 1,800 lines) and holds nearly all the safety logic.

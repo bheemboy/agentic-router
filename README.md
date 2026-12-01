@@ -213,23 +213,28 @@ Then just ask, e.g. "allow NTP to ntp.global.net". The assistant shows you the p
   command; if nobody does within 60 seconds, the change is undone.
 
 ### Status page
-`https://<lan address>:8080/` shows what's allowed, changes waiting for approval, the domains and
-IPs behind each rule, recent changes, blocked activity per device, and the raw rules. It also shows
-a red banner if the firewall is off, its rules aren't loaded, a rollback needs attention, or SSH
-from the WAN side is no longer key-only.
+`https://<lan address>:8080/` has six pages, listed in the menu along the top:
+
+- **Overview** says whether the firewall is working, with a red banner if it is off, its rules
+  aren't loaded, a rollback needs attention, or SSH from the WAN side is no longer key-only. It
+  also lists changes waiting for approval.
+- **Firewall** lists everything that is let through: your allow rules (with the domains and IPs
+  behind each one), port forwards from the internet, and the rules that are always on.
+- **Network** shows the devices on the LAN: DHCP reservations and current leases, matched by MAC
+  address, and the local DNS names, each with a lookup link.
+- **Activity** has three tabs: what the gateway has blocked per device, recent changes, and DNS
+  lookups. DNS lookups show up to 100 queries from the past 15 minutes, with a notice when earlier
+  log entries may be missing. Select a leased IP on the Network page to see that device's lookups.
+- **Settings** shows how the gateway is set up. It never shows the password or any other secret.
+- **Raw rules** shows exactly what is loaded in the running firewall, for the curious.
+
+The addresses of the older pages (port forwarding, DHCP, DNS, blocked, history) still work and
+take you to the matching new page.
 
 It is view-only: there are no buttons, and it can't change anything. It has one shared login (user
 `admin`, the password you set with `fw-agent hash-password`); give it only to people who may see
 what your network is allowed to reach. It's reachable only from the LAN unless you set
 `wan_status_page: true`, and only by the address you connected to.
-
-Open **DHCP** for reservations and current leases, matched by MAC address. Select a leased IP to open **DNS → Recent Queries** filtered to that client. **DNS → Host Overrides** shows configured records and a lookup link for each name. Recent Queries shows up to 100 queries from the past 15 minutes; a notice indicates when earlier log entries may be missing.
-
-### DHCP reservations and local DNS in chat
-
-Ask for a DHCP reservation, a static DNS record, or both in one change. For example, “Reserve the next low IP for the laptop using its wired MAC, and add a static DNS record for its hostname.” Review the proposed MAC, name and IPv4 address, then approve in chat. The assistant confirms through a fresh SSH login, checks the configured records and queries the gateway DNS server. The client receives its reservation when it obtains a new lease.
-
-A reservation uses a single-label hostname. A static DNS record accepts a local hostname or a name under `home.arpa`. It can exist without a lease. Multiple names can point to one LAN IP. Removing an explicit DNS record leaves any independent DHCP-derived name in effect. Chat can change entries it manages. Existing devices in the owner's configuration remain visible in inventory.
 
 **It is HTTPS only.** The gateway makes its own certificate the first time the page starts (valid
 for 15 years, key readable by root only), so nothing is bought or renewed. Because nobody vouches
@@ -299,7 +304,7 @@ systemctl unmask nftables; systemctl daemon-reload
 
 Ask chat to list, create, update or remove an IPv4 port forward. For example, “Forward WAN UDP 5000 to 192.168.10.10 on port 6000.” Each mapping selects a protocol (TCP or UDP), WAN port, LAN IP address and destination port. TCP and UDP can use the same WAN port independently. To move a mapping to another WAN port or protocol, propose its removal and replacement together.
 
-All sources reaching that WAN endpoint can connect. Give the LAN server a stable address and a return route through the gateway. TCP ports for gateway management and the website, and UDP 68 for WAN DHCP, are reserved. The read-only **Port Forwarding** page lists configured mappings. Earlier RDP mappings appear as TCP forwards to destination port 3389.
+All sources reaching that WAN endpoint can connect. Give the LAN server a stable address and a return route through the gateway. TCP ports for gateway management and the website, and UDP 68 for WAN DHCP, are reserved. The read-only **Firewall** page lists configured mappings. Earlier RDP mappings appear as TCP forwards to destination port 3389.
 
 ## License
 

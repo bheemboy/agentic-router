@@ -335,3 +335,39 @@ def test_settings_empty_dns_and_escaped_admin_values():
     assert "None set" in render_settings(view(upstream_dns=[]))
     html = render_settings(view(admin=dict(view()["admin"], wan_sources_plain="<u>src</u>", wan_if="<s>eth</s>")))
     assert "<u>src" not in html and "<s>eth" not in html
+
+
+def test_every_page_answers_on_both_sides_and_explains_itself(tmp_path):
+    intros = {"/firewall": "Everything that is let through.", "/network": "The devices on the LAN",
+              "/activity": "What the gateway has blocked", "/settings": "How this gateway is set up.",
+              "/raw": "Exactly what is loaded in the running firewall"}
+    for wan in (False, True):
+        get = served(tmp_path / str(wan), wan=wan)
+        try:
+            assert get("/")[0] == 200
+            for path, text in intros.items():
+                assert get(path, auth=None)[0] == 401
+                status, _, body = get(path)
+                assert status == 200 and text in body, path
+        finally:
+            get.server.shutdown(); get.server.server_close()
+
+
+def test_only_get_is_answered_on_new_addresses(tmp_path):
+    import http.client
+    from test_wan_admin import AUTH
+    get = served(tmp_path)
+    try:
+        for path in ("/firewall", "/network", "/activity", "/activity/changes", "/settings", "/raw"):
+            for method in ("POST", "PUT", "DELETE"):
+                c = http.client.HTTPConnection("127.0.0.1", get.port, timeout=5)
+                c.putrequest(method, path, skip_host=True)
+                c.putheader("Host", f"127.0.0.1:{get.port}")
+                c.putheader("Authorization", AUTH)
+                c.putheader("Content-Length", "0")
+                c.endheaders()
+                r = c.getresponse()
+                assert r.status == 405 and r.getheader("Allow") == "GET", (method, path)
+                c.close()
+    finally:
+        get.server.shutdown(); get.server.server_close()

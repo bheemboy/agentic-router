@@ -649,7 +649,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(self._page("Settings", "settings", render_settings(eng.settings_view())))
         if path == "/raw":
             raw = eng.sys.run(["nft", "list", "table", "inet", "fwagent"], check=False, mutating=False)
-            return self._send(self._page("Raw rules", "raw", f'<section class="card" style="padding:16px 20px"><h2 style="margin-bottom:10px">Active nftables rules</h2><pre>{escape(raw or "(table not loaded)")}</pre></section>'))
+            return self._send(self._page("Raw rules", "raw", intro("Raw rules", "Exactly what is loaded in the running firewall, as the system reports it. Everything on the other pages is built from this.") + f'<section class="card" style="padding:16px 20px"><h2 style="margin-bottom:10px">Active nftables rules</h2><pre>{escape(raw or "(table not loaded)")}</pre></section>'))
         if m := re.fullmatch(r"/proposal/([a-f0-9]{8,32})", path):
             try:
                 prop = eng.store.load_proposal(m.group(1))
