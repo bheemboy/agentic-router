@@ -319,3 +319,19 @@ def test_settings_page_escapes_and_hides(tmp_path):
         assert "pbkdf2" not in body and str(get.eng.config.state_dir) not in body and "SHA-256" not in body
     finally:
         get.server.shutdown(); get.server.server_close()
+
+
+def test_settings_behaviour_notice_sits_between_chat_and_quic():
+    notices = {True: "Matches the rules that are running.", False: "config.yaml has been edited",
+               None: "Could not compare"}
+    for built, text in notices.items():
+        html = render_settings(view(built_matches=built))
+        card = html[html.index("<h2>Behaviour</h2>"):]
+        assert card.index("Chat assistant can apply changes") < card.index(text) < card.index("QUIC (UDP 443)")
+        assert "applies from the next change" in card
+
+
+def test_settings_empty_dns_and_escaped_admin_values():
+    assert "None set" in render_settings(view(upstream_dns=[]))
+    html = render_settings(view(admin=dict(view()["admin"], wan_sources_plain="<u>src</u>", wan_if="<s>eth</s>")))
+    assert "<u>src" not in html and "<s>eth" not in html

@@ -357,6 +357,17 @@ def render_settings(view: dict) -> str:
     src = a.get("wan_sources_plain")
     yn = lambda b: "Yes" if b else "No"
     admin_notes = note(admin_note) + note(differs)
+    dl = lambda rows: "<dl>" + "".join(f"<dt>{escape(k)}</dt><dd>{escape(v)}</dd>" for k, v in rows) + "</dl>"
+    first = [("Unconfirmed changes undo after", f"{view.get('rollback_seconds')} seconds · applies from the next change"),
+             ("Chat assistant can apply changes", yn(view.get("chat_can_apply"))
+              + ". A chat session that is already open keeps the tools it started with.")]
+    built = [("QUIC (UDP 443) for web rules", "Allowed" if view.get("allow_quic") else "Blocked"),
+             ("Blocked traffic is logged", yn(view.get("log_blocked")))]
+    if why == "off":
+        behaviour = card("Behaviour", note(built_note), first + built)
+    else:
+        behaviour = ('<section class="card"><div class="head"><h2>Behaviour</h2></div>'
+                     + dl(first) + note(built_note) + dl(built) + "</section>")
     return (intro("Settings", "How this gateway is set up. The owner sets these in config.yaml on the gateway; "
                               "the AI can't change them and nor can this page.")
             + card("Network ports", admin_notes, [
@@ -364,18 +375,13 @@ def render_settings(view: dict) -> str:
                 ("Gateway's LAN address", str(a.get("lan_address")))])
             + card("Addresses and names", note(built_note), [
                 ("Addresses handed out", f"{rng[0]} to {rng[1]}" if rng else "Not handed out"),
-                ("Names are looked up at", ", ".join(str(x) for x in view.get("upstream_dns") or [])),
+                ("Names are looked up at", ", ".join(str(x) for x in view.get("upstream_dns") or []) or "None set"),
                 ("Named devices", device_text)])
             + card("Admin access", admin_notes, [
                 ("From the LAN", lan_admin),
                 ("SSH from the internet side", f"With a key, from {src}" if src else "Off"),
                 ("Status page from the internet side", "On" if a.get("wan_status_page") else "Off")])
-            + card("Behaviour", note(built_note), [
-                ("Unconfirmed changes undo after", f"{view.get('rollback_seconds')} seconds"),
-                ("Chat assistant can apply changes", yn(view.get("chat_can_apply"))
-                 + ". A chat session that is already open keeps the tools it started with."),
-                ("QUIC (UDP 443) for web rules", "Allowed" if view.get("allow_quic") else "Blocked"),
-                ("Blocked traffic is logged", yn(view.get("log_blocked")))]))
+            + behaviour)
 
 
 def render_rule(st: dict, rule_id: str, raw_rules: str) -> str | None:
