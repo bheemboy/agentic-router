@@ -298,6 +298,13 @@ working remotely over the WAN port.
    `--dry-run web` is refused. The TLS handshake runs in the request's thread, never in the accept
    loop. `fw-agent status` shows the fingerprint; keep it there.
 
+### Added for the six-page status layout
+42. **While a switch-on is waiting for confirmation, no page states what it cannot know** (owner's
+   decision of 30 Nov 2026). With `init-pending` present (`init_pending` in `status()` and
+   `settings_view()`), the pages never say the firewall is off, never say settings are in force,
+   and never list admin access from the internet side from the last confirmed record: they say
+   "cannot say" and show the "Switch-on" item. A gateway that is simply off still says so.
+
 ## Conventions
 - Python 3.11+, standard library first. Runtime deps are only PyYAML (+ optional `anthropic`, `mcp`).
 - `mcp` must work on both 1.x (`mcp.server.fastmcp.FastMCP`) and 2.x (`mcp.server.mcpserver.MCPServer`).
