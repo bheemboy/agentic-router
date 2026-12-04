@@ -219,8 +219,9 @@ Then just ask, e.g. "allow NTP to ntp.global.net". The assistant shows you the p
 - **Overview** says whether the firewall is working, with a red banner if it is off, its rules
   aren't loaded, a rollback needs attention, or SSH from the WAN side is no longer key-only. It
   also lists changes waiting for approval.
-- **Firewall** lists everything that is let through: your allow rules (with the domains and IPs
-  behind each one), port forwards from the internet, and the rules that are always on.
+- **Firewall** lists everything that is let through: your allow rules, with every domain and
+  address range behind each one (hover a built-in service's domain to see why it's needed), and
+  port forwards from the internet.
 - **Network** shows the devices on the LAN: DHCP reservations and current leases, matched by MAC
   address, and the local DNS names, each with a lookup link.
 - **Activity** has three tabs: what the gateway has blocked per device, recent changes, and DNS

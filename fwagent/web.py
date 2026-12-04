@@ -28,8 +28,8 @@ from urllib.parse import parse_qs, parse_qsl, urlparse
 from . import rulesets
 from .engine import NEEDS_REPAIR, Engine, EngineError
 from .lan_view import render_network, render_queries
-from .policy import PolicyError
-from .services import domain_reason
+from .policy import PolicyError, _cidr_text
+from .services import SERVICES, domain_reason
 
 ITERATIONS = 200_000
 
@@ -61,7 +61,6 @@ header{display:flex;flex-wrap:wrap;align-items:center;gap:16px;padding:14px 28px
 .wrap{display:flex;flex-wrap:wrap;gap:24px;padding:24px 28px;max-width:1400px;margin:0 auto}
 nav{flex:1 1 180px;max-width:220px;display:flex;flex-direction:column;gap:4px}
 nav a{padding:10px 12px;border-radius:8px;color:#374151}nav a.on{background:#E6F4F1;color:#0F5F58;font-weight:500}
-nav a small{display:block;font-size:12px;color:#6B7280;font-weight:400}
 .intro{margin:0}.intro h1{margin:0;font-size:22px;font-weight:600}.intro p{margin:2px 0 0;color:#4B5563}
 .group{font-size:12px;font-weight:600;letter-spacing:.04em;color:#4B5563;text-transform:uppercase;padding:14px 0 8px;border-top:1px solid #F0F1F3;display:flex;justify-content:space-between}
 .group:first-of-type{border-top:0}.group span{font-weight:400;text-transform:none;letter-spacing:0}
@@ -90,6 +89,10 @@ button:disabled{cursor:wait;opacity:.6}
 .rs-line{font-size:12px;color:#4B5563;margin:0 0 4px -8px;padding:2px 8px;border-radius:6px;width:fit-content;transition:background-color 1.2s ease,color 1.2s ease}.rs-flash{background:#E6F4F1;color:#0F5F58;font-weight:600;transition:none}.rs-working{display:flex;align-items:center;gap:8px;color:#4B5563}.rs-spin{width:14px;height:14px;border:2px solid #D1D5DB;border-top-color:#0F766E;border-radius:50%;animation:rs-spin .8s linear infinite}@keyframes rs-spin{to{transform:rotate(360deg)}}.pv td{font-weight:600}
 .rs-ask{margin:8px 0}.rs-ask .note{margin:0}.rs-buttons{margin-top:8px;display:flex;gap:8px}
 .done{margin:8px 0;padding:10px 14px;border-radius:10px;color:#0F5F58;background:#E6F4F1}
+td{vertical-align:top}td.nw{white-space:nowrap}.dests{display:flex;flex-wrap:wrap;gap:6px}
+.dest{padding:2px 10px;border-radius:999px;background:#F3F4F6;border:1px solid #E5E7EB;font:12px/1.6 ui-monospace,"JetBrains Mono",Menlo,monospace;white-space:nowrap}
+.dest .star{color:#9CA3AF}.dest[title]{cursor:help}.key,.used{font-size:12px;color:#4B5563}.key{margin-top:8px}
+.let-in-line{margin:-6px 0 6px}
 """
 
 SHIELD = '<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#0F766E" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/><path d="M9 12l2 2 4-4"/></svg>'
@@ -115,12 +118,12 @@ def _when(iso: str | None) -> str:
 
 
 MENU = (
-    ("overview", "/", "Overview", "Is it working?"),
-    ("firewall", "/firewall", "Firewall", "What is open"),
-    ("network", "/network", "Network", "Devices and names"),
-    ("activity", "/activity", "Activity", "What happened"),
-    ("settings", "/settings", "Settings", "How it is set up"),
-    ("raw", "/raw", "Raw rules", "For the curious"),
+    ("overview", "/", "Overview"),
+    ("firewall", "/firewall", "Firewall"),
+    ("network", "/network", "Network"),
+    ("activity", "/activity", "Activity"),
+    ("settings", "/settings", "Settings"),
+    ("raw", "/raw", "Raw rules"),
 )
 PILLS = {"protecting": ("ok", "Protecting"), "off": ("no", "Off"), "attention": ("warn", "Needs attention")}
 
@@ -157,13 +160,11 @@ def render_activity_changes(history: list[dict]) -> str:
     return f'<section class="card"><div class="head"><h2>Change history</h2></div><table><tr><th>When</th><th>Change</th><th>Status</th><th>Via</th></tr>{rows}</table></section>'
 
 
-def page(title: str, active: str, body: str, refresh: bool = False, script: str = "", state: str | None = None,
-         switching: bool = False) -> str:
-    """`script` is trusted code written in this file only; it runs under a per-response nonce.
-    `switching` says the Firewall page may switch rule sets (status_page_can_switch_sets)."""
+def page(title: str, active: str, body: str, refresh: bool = False, script: str = "", state: str | None = None) -> str:
+    """`script` is trusted code written in this file only; it runs under a per-response nonce."""
     nav = "".join(
-        f'<a href="{href}" class="{"on" if key == active else ""}">{label}<small>{hint}</small></a>'
-        for key, href, label, hint in MENU
+        f'<a href="{href}" class="{"on" if key == active else ""}">{label}</a>'
+        for key, href, label in MENU
     )
     meta = '<meta http-equiv="refresh" content="30">' if refresh else ""
     host = escape(os.uname().nodename)
@@ -172,7 +173,7 @@ def page(title: str, active: str, body: str, refresh: bool = False, script: str 
     pill = f'<span class="pill {cls}">{text}</span>' if text else ""
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 {meta}<title>{escape(title)} · Agentic Router · {host}</title><style>{CSS}</style></head><body>
-<header>{SHIELD}<span class="brand">Agentic Router</span><span class="host mono">{host}</span><span style="flex:1"></span>{pill}<span class="sub">{"View only, except rule sets" if switching else "View only"}</span></header>
+<header>{SHIELD}<span class="brand">Agentic Router</span><span class="host mono">{host}</span><span style="flex:1"></span>{pill}</header>
 <div class="wrap"><nav aria-label="Sections">{nav}
 </nav>
 <main>{body}</main></div>{js}</body></html>"""
@@ -180,14 +181,14 @@ def page(title: str, active: str, body: str, refresh: bool = False, script: str 
 
 NONCE_MARK = "@@FWAGENT-NONCE@@"
 RED = 'style="background:#FEE2E2;color:#991B1B"'
-NOTHING_IN = "Nothing. No connection can start from the internet."
+NOTHING_IN = "No port forwards."
 NOTHING_SET_UP = "Nothing is set up to be let in."
 CANNOT_SAY = "Cannot say while a switch-on is waiting for confirmation."
 INIT_WAITING = "A switch-on (fw-agent init) is waiting for confirmation."
 
 
 def empty_let_in(st: dict, protecting: bool) -> str:
-    """What to say when nothing is let in: only a gateway that is protecting can say "nothing"."""
+    """What to say when there are no port forwards: only a gateway that is protecting can say so plainly."""
     if st.get("init_pending"):
         text = CANNOT_SAY
     elif protecting:
@@ -198,18 +199,26 @@ def empty_let_in(st: dict, protecting: bool) -> str:
 
 
 def let_in_rows(st: dict) -> list[tuple[str, str, str]]:
-    """What can start a connection from the internet: (title, detail, mark). Shared with the Firewall page."""
-    rows = [(f'{str(f["protocol"]).upper()} port {f["wan_port"]}',
+    """The port forwards, as (title, detail, mark). Admin access from the WAN side is not listed
+    here: it reaches the gateway itself, and the Settings page shows it."""
+    return [(f'{str(f["protocol"]).upper()} port {f["wan_port"]}',
              f'anyone on the internet → {f["ip"]} port {f["destination_port"]}', "Open to all")
             for f in st.get("port_forwards", [])]
-    if st.get("init_pending"):  # the record describes the last confirmed switch-on, not this one
-        return rows + [("Admin access from the internet side", CANNOT_SAY, "Switch-on")]
-    wa = st.get("wan_admin") or {}
-    if wa.get("ssh_sources"):
-        rows.append(("SSH with a key", f'from {wa["ssh_sources"]} → this gateway', "Set by the owner"))
-    if wa.get("status_page"):
-        rows.append(("This status page", "from the internet side → this gateway", "Set by the owner"))
-    return rows
+
+
+def let_in_line(st: dict) -> str:
+    """The line under "Let in from the internet" on the Firewall page. It names admin access from
+    the WAN side only when it is in force and no switch-on is waiting (rule 42)."""
+    text = "Port forwards to devices on the LAN."
+    wa = {} if st.get("init_pending") else (st.get("wan_admin") or {})
+    ssh, web = bool(wa.get("ssh_sources")), bool(wa.get("status_page"))
+    if ssh and web:
+        text += " SSH and this website are reached on the gateway itself."
+    elif ssh:
+        text += " SSH is reached on the gateway itself."
+    elif web:
+        text += " This website is reached on the gateway itself."
+    return f'<div class="sub let-in-line">{escape(text)}</div>'
 
 
 def _needs_a_person(st: dict) -> str:
@@ -255,10 +264,6 @@ def _needs_a_person(st: dict) -> str:
 
 def render_overview(st: dict) -> str:
     wan, lan = st["wan"], st["lan"]
-    wa = st.get("wan_admin") or {}
-    wan_parts = ([f"SSH with a key from {wa['ssh_sources']}"] if wa.get("ssh_sources") else []) + (["this status page"] if wa.get("status_page") else [])
-    wan_note = (f' <b>Admin access from the WAN side:</b> {escape("; ".join(wan_parts))}.'
-                if wan_parts and not st.get("init_pending") else "")
     pending = _needs_a_person(st)
     n_rules, learned = len(st["rules"]), sum(r["learned_ips"] for r in st["rules"])
     rules = ""
@@ -267,14 +272,14 @@ def render_overview(st: dict) -> str:
         dc, ips = r["domain_count"], r["learned_ips"]
         extra = f' · {dc} domain{"s" if dc != 1 else ""} · {ips} IP{"s" if ips != 1 else ""} learned' if dc else ""
         rules += f"""<div class="row"><div class="grow"><div style="font-weight:500">{escape(r["title"])}</div>
-<div class="sub">{escape(r["plain"].split(": ", 1)[-1])}{extra}</div></div>{badge}<a href="/rule/{escape(r["id"])}">Details</a></div>"""
+<div class="sub">{escape(r["plain"].split(": ", 1)[-1])}{extra}</div></div>{badge}</div>"""
     let_in = "".join(
         f'<div class="row"><div class="grow"><div style="font-weight:500">{escape(t)}</div><div class="sub">{escape(d)}</div></div>'
         f'<span class="pill {"warn" if m == "Open to all" else "muted-pill"}">{escape(m)}</span></div>'
         for t, d, m in let_in_rows(st)
     ) or empty_let_in(st, not st.get("off_unfinished") and st.get("activated", True) and st.get("table_loaded", True))
     n_in = len(let_in_rows(st))
-    in_count = "" if st.get("init_pending") else f'{n_in} {"entry" if n_in == 1 else "entries"}'
+    in_count = "" if st.get("init_pending") else f'{n_in} port forward{"" if n_in == 1 else "s"}'
     if st.get("activated", True) and st.get("table_loaded", True):
         gateway_line = "Default: block everything"
     elif st.get("init_pending"):  # rules may already be live: not "off", not yet confirmed
@@ -303,8 +308,7 @@ def render_overview(st: dict) -> str:
 <div class="group">Let in from the internet <span>{in_count}</span></div>{let_in}
 <div class="group">Everything else <span>{st["blocked_packets"]:,} blocked since the last change</span></div>
 <div class="row"><div class="grow"><div style="font-weight:500">Everything else</div>
-<div class="sub">Including outside DNS servers, encrypted DNS (DoH/DoT) and QUIC</div></div><span class="pill no">Blocked</span><a href="/activity">Activity</a></div>
-<div class="note"><b>Always on, the AI can't change these:</b> admin access from the LAN, DNS and DHCP for LAN devices, the gateway's own updates and time sync.{wan_note} <a href="/firewall">See the full list</a></div></section>
+<div class="sub">Including outside DNS servers, encrypted DNS (DoH/DoT) and QUIC</div></div><span class="pill no">Blocked</span><a href="/activity">Activity</a></div></section>
 <div class="c2">
 <section class="card"><div class="head"><h2>Recent changes</h2><a href="/activity/changes">All changes</a></div>{changes or '<div class="row sub">No changes yet.</div>'}</section>
 <section class="card"><div class="head"><h2>Most blocked, last hour</h2><a href="/activity">All activity</a></div>{blocks}
@@ -320,15 +324,67 @@ def firewall_admin(view: dict) -> dict | None:
     return view.get("admin") if view.get("admin_in_force") and not view.get("init_pending") else None
 
 
-def _where_how(plain: str) -> tuple[str, str]:
-    """"Where to" and "How" from a rule's one-line description (policy.describe_rule)."""
-    desc = plain.split(": ", 1)[-1]
-    if " → " in desc:
-        desc = desc.split(" → ", 1)[1]
-    where, sep, how = desc.rpartition(" on ")
-    if not sep:
-        where, how = desc, ""
-    return where, how
+def _cidr_label(c) -> str:
+    try:
+        return _cidr_text(str(c))
+    except ValueError:
+        return str(c)
+
+
+def _where_cell(r: dict) -> tuple[str, str | None]:
+    """Every destination of a rule as a pill, and the first domain (for the key line). `r` is a
+    rule as status() or a saved set's `typed_rules` gives it; every value is escaped (rule 4f)."""
+    svc = SERVICES.get(r.get("service")) if isinstance(r.get("service"), str) else None
+    from_service = [d for d, _ in svc.domains] if svc else []
+    domains = list(from_service)
+    for d in r.get("domains") or []:
+        if d not in domains:
+            domains.append(d)
+    pills = []
+    for d in domains:
+        why = domain_reason(d) if d in from_service else None
+        title = f' title="{escape(str(why))}"' if why else ""
+        pills.append(f'<span class="dest"{title}><span class="star">*.</span>{escape(str(d))}</span>')
+    pills += [f'<span class="dest">{escape(_cidr_label(c))}</span>' for c in r.get("cidrs") or []]
+    if not pills:
+        pills = ['<span class="dest">any address</span>']
+    return f'<div class="dests">{"".join(pills)}</div>', (str(domains[0]) if domains else None)
+
+
+def _how_text(r: dict) -> str:
+    """Protocol and ports in policy.describe_rule's words ("TCP port 443", "any UDP port")."""
+    svc = SERVICES.get(r.get("service")) if isinstance(r.get("service"), str) else None
+    proto = r.get("protocol") or (svc.protocol if svc else "tcp")
+    proto = {"tcp": "TCP", "udp": "UDP", "both": "TCP/UDP"}.get(proto, str(proto))
+    ports = list(r.get("ports") or (svc.ports if svc else []))
+    if not ports:
+        return f"any {proto} port"
+    return f"{proto} port{'s' if len(ports) > 1 else ''} {', '.join(str(p) for p in ports)}"
+
+
+def _rules_table(rules: list[dict], used: bool) -> str:
+    """The "Allowed out to the internet" table, for the live rules (with Used) and for a saved
+    set's preview (without). One key line under it explains the "*." pills."""
+    rows, first = "", None
+    for r in rules:
+        where, dom = _where_cell(r)
+        first = first or dom
+        who = ", ".join(str(d) for d in r.get("devices") or []) or "All devices"
+        paused = "" if r.get("enabled", True) is not False else ' <span class="pill muted-pill">Paused</span>'
+        cells = (f'<td>{escape(str(r.get("title", "")))}{paused}</td><td class="nw">{escape(who)}</td>'
+                 f'<td>{where}</td><td class="nw">{escape(_how_text(r))}</td>')
+        if used:
+            n = r.get("learned_ips", 0)
+            learned = (f'<div class="used">{escape(str(n))} address{"" if n == 1 else "es"} learned</div>'
+                       if r.get("domains") or r.get("service") else "")
+            cells += f'<td class="nw">{_fmt_bytes(r.get("bytes", 0))}{learned}</td>'
+        rows += f"<tr>{cells}</tr>"
+    if not rows:
+        return NO_RULES
+    key = (f'<div class="key"><span class="dest"><span class="star">*.</span>{escape(first)}</span> '
+           f'means {escape(first)} and everything under it.</div>') if first else ""
+    head = "<th>Rule</th><th>Who</th><th>Where to</th><th>How</th>" + ("<th>Used</th>" if used else "")
+    return f'<div style="overflow-x:auto"><table><tr>{head}</tr>{rows}</table></div>{key}'
 
 
 NO_RULES = '<div class="row sub">No outbound rules. Everything to the internet is blocked.</div>'
@@ -351,19 +407,9 @@ def page_token(secret: bytes, base: str, set_hash: str, set_id: str, expires) ->
     return hmac.new(secret, msg, hashlib.sha256).hexdigest()
 
 
-def _set_table(rules: list[str]) -> str:
-    """A saved set's rules (describe_rule(full=True) lines), in the live table's columns."""
-    rows = ""
-    for text in rules:
-        title, _, rest = str(text).partition(": ")
-        who = rest.split(" → ", 1)[0] if " → " in rest else ""
-        where, how = _where_how(str(text))
-        rows += (f'<tr><td>{escape(title)}</td><td>{escape("All devices" if who == "all devices" else who)}</td>'
-                 f'<td>{escape(where)}</td><td>{escape(how)}</td></tr>')
-    if not rows:
-        return NO_RULES
-    return (f'<div style="overflow-x:auto"><table><tr><th>Rule</th><th>Who</th><th>Where to</th><th>How</th></tr>'
-            f'{rows}</table></div>')
+def _set_table(rules: list[dict]) -> str:
+    """A saved set's rules (its `typed_rules`), in the live table's columns."""
+    return _rules_table([r for r in rules if isinstance(r, dict)], used=False)
 
 
 # The Firewall page's own script for rule sets. Trusted code written here only, run under the
@@ -426,7 +472,7 @@ def _switch_card(live_table: str, switch: dict, protecting: bool, init_pending: 
     for s in sets:
         sid, name = escape(str(s["id"])), escape(str(s["name"]))
         stale = f'<div class="rs-line">{escape(SAVE_AGAIN)}</div>' if s.get("needs_saving_again") else ""
-        tables += f'<div class="rs-set pv" data-set="{sid}" hidden>{stale}{_set_table(s.get("rules") or [])}</div>'
+        tables += f'<div class="rs-set pv" data-set="{sid}" hidden>{stale}{_set_table(s.get("typed_rules") or [])}</div>'
         if s["id"] == current or s.get("needs_saving_again"):  # no Apply for a set that must be saved again
             continue
         hidden = "".join(f'<input type="hidden" name="{k}" value="{escape(str(v))}">' for k, v in (
@@ -450,50 +496,20 @@ def _switch_card(live_table: str, switch: dict, protecting: bool, init_pending: 
 
 def render_firewall(st: dict, admin: dict | None = None, state: str = "protecting",
                     switch: dict | None = None) -> str:
-    """Everything that is let through. `admin` is Engine.settings_view()["admin"] (ports in force);
-    `state` is Engine.page_state(), the same the pill shows. Only a protecting gateway enforces it.
+    """Everything that is let through. `admin` is no longer shown (admin access is on the Settings
+    page) and is accepted only so older callers keep working. `state` is Engine.page_state(), the same the pill shows. Only a protecting gateway enforces it.
     `switch` is the rule-set dropdown's data (status_page_can_switch_sets on); None leaves the card
     exactly as it is without the setting."""
     protecting = state == "protecting"
-    rule_rows = ""
-    for r in st["rules"]:
-        where, how = _where_how(r["plain"])
-        who = ", ".join(r["devices"]) or "All devices"
-        paused = "" if r["enabled"] else ' <span class="pill muted-pill">Paused</span>'
-        rule_rows += (f'<tr><td>{escape(r["title"])}{paused}</td><td>{escape(who)}</td><td>{escape(where)}</td>'
-                      f'<td>{escape(how)}</td><td>{_fmt_bytes(r["bytes"])}</td>'
-                      f'<td><a href="/rule/{escape(r["id"])}">Details</a></td></tr>')
-    rules = (f'<div style="overflow-x:auto"><table><tr><th>Rule</th><th>Who</th><th>Where to</th><th>How</th><th>Used</th><th></th></tr>'
-             f'{rule_rows}</table></div>') if rule_rows else NO_RULES
+    rules = _rules_table(st["rules"], used=True)
     forwards = st.get("port_forwards", [])
     in_rows = ""
     for f in forwards:
         proto, wport, ip, dport = str(f["protocol"]).upper(), f["wan_port"], f["ip"], f["destination_port"]
         in_rows += (f'<tr><td>{escape(f"{proto} port {wport}")}</td><td>{escape(f"{ip} port {dport}")}</td><td>Anyone on the internet</td>'
                     f'<td>{escape(f"Anything on the internet that reaches this gateway on {proto} port {wport} is passed to {ip} on port {dport}.")}</td></tr>')
-    for title, detail, _mark in let_in_rows(st)[len(forwards):]:
-        in_rows += (f'<tr><td>{escape(title)}</td><td>This gateway</td><td>{escape(detail)}</td>'
-                    f'<td>Set by the owner in config.yaml, not by the AI.</td></tr>')
     let_in = (f'<div style="overflow-x:auto"><table><tr><th>Arrives on</th><th>Goes to</th><th>Who can connect</th><th>In plain English</th></tr>'
               f'{in_rows}</table></div>') if in_rows else empty_let_in(st, protecting)
-    admin = admin or {}
-    ports = ", ".join(str(x) for x in admin.get("admin_tcp_ports") or [])
-    web = admin.get("web_port")
-    lan_admin = ("SSH on port " + ports if ports else "SSH") + (f" and this status page on port {web}" if web else "") + ", from the LAN."
-    wa = st.get("wan_admin") or {}
-    wan_parts = ([f"SSH with a key from {wa['ssh_sources']}"] if wa.get("ssh_sources") else []) + (["this status page"] if wa.get("status_page") else [])
-    wan_text = "; ".join(wan_parts) if wan_parts else "Off"
-    if st.get("init_pending"):  # the record describes the last confirmed switch-on, not this one
-        wan_text = CANNOT_SAY
-    always = [
-        ("Admin access from the LAN", lan_admin),
-        ("DNS and DHCP for LAN devices", "The gateway answers DNS and hands out addresses on the LAN."),
-        ("The gateway's own traffic", "The gateway's own updates and time sync."),
-        ("Admin access from the internet side", wan_text),
-    ]
-    always_rows = "".join(
-        f'<div class="row"><div class="grow"><div style="font-weight:500">{escape(t)}</div><div class="sub">{escape(d)}</div></div></div>'
-        for t, d in always)
     warning = "" if protecting else (
         f'<div class="banner" {RED}>The firewall is not protecting right now, so this page shows what is set up, '
         'not what is being enforced. See the <a href="/">Overview</a>.</div>')
@@ -502,9 +518,7 @@ def render_firewall(st: dict, admin: dict | None = None, state: str = "protectin
                     else "What is set up to be let through.")
             + (f'<section class="card"><div class="head"><h2>Allowed out to the internet</h2></div>{rules}</section>'
                if switch is None else _switch_card(rules, switch, protecting, bool(st.get("init_pending"))))
-            + f'<section class="card"><div class="head"><h2>Let in from the internet</h2></div>{let_in}</section>'
-            + f'<section class="card"><div class="head"><h2>Always on</h2><a href="/settings">Settings</a></div>{always_rows}'
-            + '<div class="note">The AI can\'t change these.</div></section>')
+            + f'<section class="card"><div class="head"><h2>Let in from the internet</h2></div>{let_in_line(st)}{let_in}</section>')
 
 
 def render_settings(view: dict) -> str:
@@ -562,8 +576,7 @@ def render_settings(view: dict) -> str:
     else:
         behaviour = ('<section class="card"><div class="head"><h2>Behaviour</h2></div>'
                      + dl(first) + note(built_note) + dl(built) + "</section>")
-    return (intro("Settings", "How this gateway is set up. The owner sets these in config.yaml on the gateway; "
-                              "the AI can't change them and nor can this page.")
+    return (intro("Settings", "How this gateway is set up.")
             + card("Network ports", admin_notes, [
                 ("Internet side (WAN)", str(a.get("wan_if"))), ("Local side (LAN)", str(a.get("lan_if"))),
                 ("Gateway's LAN address", str(a.get("lan_address")))])
@@ -576,26 +589,6 @@ def render_settings(view: dict) -> str:
                 ("SSH from the internet side", f"With a key, from {src}" if src else "Off"),
                 ("Status page from the internet side", "On" if a.get("wan_status_page") else "Off")])
             + behaviour)
-
-
-def render_rule(st: dict, rule_id: str, raw_rules: str) -> str | None:
-    r = next((x for x in st["rules"] if x["id"] == rule_id), None)
-    if not r:
-        return None
-    rows = "".join(
-        f'<tr><td class="mono">{escape(d)}</td><td>{escape(domain_reason(d) or "Added by you")}</td></tr>' for d in r["domains"]
-    )
-    dom_table = f'<section class="card"><div class="head"><h2>Domains in this rule</h2><span class="sub">{r["learned_ips"]} IPs learned · subdomains included</span></div><div style="overflow-x:auto"><table><tr><th>Domain</th><th>Why it\'s needed</th></tr>{rows}</table></div></section>' if rows else ""
-    nets = f'<section class="card" style="padding:16px 20px"><h2>Addresses</h2><div class="mono">{escape(", ".join(r["cidrs"]))}</div></section>' if r["cidrs"] else ""
-    mine = "\n".join(l for l in raw_rules.splitlines() if f"fwagent:{rule_id}\"" in l or f"r_{rule_id.replace('-', '_')}_" in l)
-    return f"""<a href="/firewall">← Back to Firewall</a>
-<div><h1 style="margin:0;font-size:24px;font-weight:600">{escape(r["title"])}</h1>
-<div class="sub">Added {_when(r["created_at"])}{(' from "' + escape(r["source"]) + '"') if r["source"] else ""}</div></div>
-<section class="card" style="padding:16px 20px"><h2 style="margin-bottom:8px">In plain English</h2><p style="margin:0">{escape(r["plain"])}</p></section>
-<div class="cols"><div class="c3" style="display:flex;flex-direction:column;gap:20px">{dom_table}{nets}</div>
-<div class="c2"><section class="card" style="padding:16px 20px"><h2>Applies to</h2><p>{escape(", ".join(r["devices"]) or "All LAN devices")}</p>
-<h2>Traffic allowed since last rule change</h2><p style="font-size:22px;font-weight:600;margin:4px 0">{_fmt_bytes(r["bytes"])}</p></section>
-<section class="card" style="padding:16px 20px"><h2 style="margin-bottom:10px">Raw rules</h2><pre>{escape(mine or "(not active)")}</pre></section></div></div>"""
 
 
 def render_proposal(prop: dict, is_open: bool) -> str:
@@ -806,7 +799,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _bare(self, title: str, body: str) -> str:
         """A page outside the menu (problem, not found), with the same header as the others."""
-        return page(title, "", body, switching=self._switching())
+        return page(title, "", body)
 
     # ---- pages
     def do_GET(self):
@@ -821,8 +814,7 @@ class Handler(BaseHTTPRequestHandler):
             self._error(RuntimeError(f"Unexpected problem ({type(e).__name__}). See `fw-agent status` on the gateway."), 500)
 
     def _page(self, title: str, active: str, body: str, state: str | None = None, **kw) -> str:
-        return page(title, active, body, state=state or self.engine.page_state(),
-                    switching=bool(self.engine.config.status_page_can_switch_sets), **kw)
+        return page(title, active, body, state=state or self.engine.page_state(), **kw)
 
     # ---- the Firewall page and its one POST (rule-set switch)
     def _set_hash(self, set_id: str) -> str | None:
@@ -870,7 +862,7 @@ class Handler(BaseHTTPRequestHandler):
         eng = self.engine
         state = eng.page_state()  # one reading for both the pill and the page's own wording
         switch = self._switch_view(result, error)
-        body = render_firewall(eng.status(), firewall_admin(eng.settings_view()), state, switch)
+        body = render_firewall(eng.status(), None, state, switch)
         script = SWITCH_SCRIPT if switch is not None and not switch.get("blocked") else ""
         self._send(self._page("Firewall", "firewall", body, state=state, script=script), code)
 
@@ -971,10 +963,12 @@ class Handler(BaseHTTPRequestHandler):
         eng = self.engine
         if path == "/":
             return self._send(self._page("Overview", "overview", render_overview(eng.status()), refresh=True))
-        if m := re.fullmatch(r"/rule/([a-z0-9\-]{1,41})", path):
-            raw = eng.sys.run(["nft", "list", "table", "inet", "fwagent"], check=False, mutating=False)
-            body = render_rule(eng.status(), m.group(1), raw)
-            return self._send(self._page("Rule", "firewall", body) if body else self._bare("Not found", "<p>No such rule.</p>"), 200 if body else 404)
+        if path == "/rule" or path.startswith("/rule/"):  # the rule Details page is gone
+            self.send_response(303)
+            self.send_header("Location", "/firewall")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if path in ("/firewall", "/port-forwarding", "/rdp"):
             return self._firewall(result=self._switched_message(urlparse(self.path).query))
         if m := re.fullmatch(r"/(?:network|dhcp|lan|dns)|/(?:network|dns)/lookup/([A-Za-z0-9.-]{1,253})", path):

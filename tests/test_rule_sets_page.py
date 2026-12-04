@@ -151,16 +151,16 @@ def test_card_is_unchanged_when_the_setting_is_off(tmp_path):
         assert status == 200
         for word in ("<form", "<select", "<template", "Rule set", "needs this page", "rs-set"):
             assert word not in body, word
-        assert "View only</span>" in body and "except rule sets" not in body
+        assert "View only" not in body and "except rule sets" not in body
         st = s.eng.status()
         assert render_firewall(st, None, "protecting") == render_firewall(st, None, "protecting", None)
     finally:
         s.close()
 
 
-def test_header_says_rule_sets_can_be_switched_when_on(srv):
+def test_header_says_nothing_about_view_only_when_on(srv):
     status, body, r = srv.get("/")
-    assert status == 200 and "View only, except rule sets" in body
+    assert status == 200 and "View only" not in body and "except rule sets" not in body
     assert "form-action 'self'" in r.getheader("Content-Security-Policy")
 
 
@@ -343,6 +343,8 @@ def test_render_firewall_escapes_whatever_it_is_given():
     st = {"rules": [], "port_forwards": [], "wan_admin": {}}
     evil = '</script><b>x"\''
     switch = {"sets": [{"id": "x", "name": evil, "rules": [f"{evil}: all devices → {evil} on TCP port 443"],
+                        "typed_rules": [dict(id=evil, title=evil, domains=[evil], cidrs=[evil], devices=[evil],
+                                             protocol=evil, ports=[evil])],
                         "set_hash": evil, "token": evil}],
               "in_force": None, "blocked": None, "base": evil, "expires": 1, "result": evil, "error": evil}
     html = render_firewall(st, None, "protecting", switch)
@@ -461,17 +463,17 @@ def test_confirming_replaces_the_question_with_a_working_line(srv):
     assert "this takes a few seconds." in body
 
 
-def test_refusals_and_problem_pages_say_rule_sets_can_be_switched(srv, monkeypatch):
+def test_refusals_say_rule_sets_can_be_switched_and_pages_do_not(srv, monkeypatch):
     status, body, _ = srv.post({}, path="/")
     assert status == 405 and "view-only" in body and "rule set" in body
     status, body, _ = srv.get("/nowhere")
-    assert status == 404 and "View only, except rule sets" in body
+    assert status == 404 and "View only" not in body and ">Protecting<" not in body
 
     def broken():
         raise web.EngineError("state unreadable")
     monkeypatch.setattr(srv.server.engine, "status", broken)
     status, body, _ = srv.get("/")
-    assert status == 409 and "View only, except rule sets" in body
+    assert status == 409 and "View only" not in body and "state unreadable" in body
 
 
 def test_refusals_say_view_only_when_switching_is_off(tmp_path):
@@ -480,6 +482,6 @@ def test_refusals_say_view_only_when_switching_is_off(tmp_path):
         status, body, _ = s.post({}, path="/")
         assert status == 405 and "view-only" in body and "rule set" not in body
         status, body, _ = s.get("/nowhere")
-        assert status == 404 and "View only</span>" in body
+        assert status == 404 and "View only" not in body
     finally:
         s.close()

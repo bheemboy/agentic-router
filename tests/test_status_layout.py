@@ -74,7 +74,10 @@ def test_menu_order_and_hints():
     html = page("Overview", "overview", "", state="protecting")
     order = [html.index(f'href="{h}"') for h in ("/", "/firewall", "/network", "/activity", "/settings", "/raw")]
     assert order == sorted(order)
-    assert "Is it working?" in html and "How it is set up" in html and "View only" in html
+    for hint in ("Is it working?", "What is open", "Devices and names", "What happened", "How it is set up",
+                 "For the curious", "View only"):
+        assert hint not in html, hint
+    assert html.count("<small>") == 0
     assert "/blocked" not in html and "/dhcp" not in html and "/history" not in html
 
 
@@ -103,7 +106,7 @@ def test_served_pages_carry_the_pill_and_errors_do_not(tmp_path):
 from fwagent.web import render_overview
 
 FWD = dict(op="set_port_forward", protocol="udp", wan_port=5000, ip="192.168.10.10", destination_port=6000)
-NOTHING = "Nothing. No connection can start from the internet."
+NOTHING = "No port forwards."
 
 
 def test_overview_lists_what_is_let_in(tmp_path):
@@ -111,20 +114,23 @@ def test_overview_lists_what_is_let_in(tmp_path):
     apply_ok(eng, [NTP])
     html = render_overview(eng.status())
     assert NOTHING in html and 'class="tile"' not in html
-    assert "1 rule" in html and "blocked since the last change" in html and "Always on, the AI can't change these" in html
+    assert "1 rule" in html and "blocked since the last change" in html and "Always on" not in html
+    assert "AI can" not in html and "0 port forwards" in html
     assert html.index("Allowed out to the internet") < html.index("Let in from the internet") < html.index("Everything else")
     apply_ok(eng, [FWD])
     html = render_overview(eng.status())
     assert "UDP port 5000" in html and "192.168.10.10 port 6000" in html and "Open to all" in html
-    assert NOTHING not in html
+    assert NOTHING not in html and "1 port forward<" in html
 
 
-def test_overview_counts_wan_admin_as_a_way_in(tmp_path):
+def test_overview_lists_only_port_forwards_as_ways_in(tmp_path):
     eng = live_engine(tmp_path)
+    apply_ok(eng, [NTP])                               # protecting: rules loaded
     st = eng.status()
     st["wan_admin"] = dict(st["wan_admin"], ssh_sources="any address", status_page=True)
     html = render_overview(st)
-    assert NOTHING not in html and "SSH with a key" in html and "Set by the owner" in html
+    assert NOTHING in html and "SSH with a key" not in html and "Set by the owner" not in html
+    assert "This status page" not in html and "Admin access from the WAN side" not in html
 
 
 def test_overview_escapes_rule_text(tmp_path):
@@ -153,7 +159,7 @@ def test_firewall_page_and_its_old_addresses(tmp_path):
         for path in ("/firewall", "/port-forwarding", "/rdp"):
             assert get(path, auth=None)[0] == 401
             status, _, body = get(path)
-            assert status == 200 and "Let in from the internet" in body and "Always on" in body
+            assert status == 200 and "Let in from the internet" in body and "Always on" not in body
             assert "is passed to 192.168.10.10 on port 6000" in body
     finally:
         get.server.shutdown(); get.server.server_close()
@@ -176,22 +182,19 @@ def test_firewall_page_escapes_let_in_values(tmp_path):
     st["port_forwards"] = [dict(protocol="tcp", wan_port=1, ip="<b>9</b>", destination_port=2)]
     html = render_firewall(st, dict(admin_tcp_ports=[22], web_port="<s>"))
     assert "<img" not in html and "<b>9" not in html and "<s>" not in html
-    assert "&lt;img" in html
+    assert "&lt;b&gt;9&lt;/b&gt;" in html
 
 
-def test_firewall_always_on_states_ports_only_when_in_force(tmp_path):
+def test_firewall_has_no_always_on_card(tmp_path):
     from fwagent.web import render_firewall, firewall_admin
-    eng = live_engine(tmp_path)                        # marker is "x": no record
-    view = eng.settings_view()
-    assert not view["admin_in_force"]
-    html = render_firewall(eng.status(), firewall_admin(view))
-    assert "SSH on port" not in html and "status page on port" not in html
+    eng = live_engine(tmp_path)
     record = dict(eng._admin_settings(), admin_tcp_ports=[2222], web_port=8765)
     (eng.store.dir / "init-confirmed").write_text(json.dumps({"admin": record}))
     view = eng.settings_view()
     assert view["admin_in_force"]
     html = render_firewall(eng.status(), firewall_admin(view))
-    assert "SSH on port 2222 and this status page on port 8765, from the LAN." in html
+    assert "Always on" not in html and "SSH on port" not in html and "AI can" not in html
+    assert "Admin access from the internet side" not in html
 
 
 from datetime import datetime
@@ -441,8 +444,8 @@ def test_firewall_and_settings_with_a_pending_init(tmp_path):
         html = render_firewall(eng.status(), firewall_admin(view), eng.page_state())
         assert NOTHING not in html and CANNOT_SAY in html
         assert "SSH on port" not in html and "status page on port" not in html
-        always_on = html.split("Admin access from the internet side", 1)[1]
-        assert CANNOT_SAY in always_on and ">Off<" not in always_on
+        assert "Admin access from the internet side" not in html and ">Off<" not in html
+        assert "reached on the gateway itself" not in html
         html = render_settings(view)
         assert html.count(INIT_SETTINGS) == notices and "In force since" not in html
         assert "different admin settings" not in html
@@ -479,7 +482,7 @@ def test_a_gateway_that_is_off_still_says_so(tmp_path):
     html = render_overview(eng.status())
     assert "Not protecting right now" in html and "Switch-on waiting for confirmation" not in html
     html = render_firewall(eng.status(), None, "off")
-    assert ">Off<" in html.split("Admin access from the internet side", 1)[1]
+    assert SET_UP in html and NOTHING not in html
 
 
 def test_settings_page_without_a_pending_init_keeps_its_notices():
@@ -546,14 +549,19 @@ def test_changes_tolerate_missing_and_null_fields(tmp_path):
     assert "&lt;b&gt;s" in html and "None" not in html
 
 
-def test_rule_page_highlights_firewall_in_the_menu(tmp_path):
+def test_old_rule_pages_send_you_to_the_firewall_page(tmp_path):
     get = served(tmp_path)
     try:
         apply_ok(get.eng, [NTP])
         rid = get.eng.policy().rules[0].id
-        status, _, body = get(f"/rule/{rid}")
-        assert status == 200 and '<a href="/firewall" class="on">' in body
-        assert '<a href="/" class="on">' not in body
+        for path in (f"/rule/{rid}", "/rule/x", "/rule/"):
+            status, head, body = get(path)
+            assert status == 303 and "\r\nLocation: /firewall\r\n" in head + "\r\n" and body == "", path
+            assert get(path, auth=None)[0] == 401          # behind the same login as every page
+        assert get(f"/rule/{rid}", host="evil.example")[0] == 421
+        status, _, body = get("/firewall")
+        assert "Details" not in body and "/rule/" not in body
+        assert "Details" not in get("/")[2] and "/rule/" not in get("/")[2]
     finally:
         get.server.shutdown(); get.server.server_close()
 
@@ -575,3 +583,162 @@ def test_dns_lookups_table_escapes(tmp_path):
 def test_dead_css_is_gone():
     from fwagent.web import CSS
     assert ".tile" not in CSS and "button{" not in CSS
+
+
+# ---------------------------------------------------------------- every destination as a pill
+
+from fwagent import web as web_module
+from fwagent.services import domain_reason
+
+WINDOWS = ["microsoft.com", "cloudfront.net", "oneget.org", "trafficmanager.net", "blob.core.windows.net",
+           "azurefd.net", "powershellgallery.com"]
+
+
+def pill(d: str, title: str | None = None) -> str:
+    t = f' title="{title}"' if title is not None else ""
+    return f'<span class="dest"{t}><span class="star">*.</span>{d}</span>'
+
+
+def allowed_table(html: str) -> str:
+    return html.split("<h2>Allowed out to the internet</h2>", 1)[1].split("Let in from the internet", 1)[0]
+
+
+def test_every_domain_is_a_pill_and_nothing_is_cut_short(tmp_path):
+    eng = live_engine(tmp_path)
+    apply_ok(eng, [dict(op="add_rule", rule=dict(id="win", title="Windows", domains=WINDOWS, ports=[443]))])
+    html = render_firewall(eng.status())
+    table = allowed_table(html)
+    for d in WINDOWS:
+        assert pill(d) in table, d
+    assert " more" not in table and "<th>Used</th>" in table
+    assert "<th>Rule</th><th>Who</th><th>Where to</th><th>How</th><th>Used</th></tr>" in table
+    assert ">TCP port 443<" in table and ">All devices<" in table
+    assert (f'<div class="key">{pill("microsoft.com")} means microsoft.com and everything under it.</div>'
+            in table)
+
+
+def test_address_ranges_are_plain_pills(tmp_path):
+    eng = live_engine(tmp_path)
+    apply_ok(eng, [dict(op="add_rule", rule=dict(id="any", title="Anything", cidrs=["0.0.0.0/0"], ports=[8443])),
+                   dict(op="add_rule", rule=dict(id="lab", title="Lab", cidrs=["203.0.113.0/24"], ports=[22]))])
+    table = allowed_table(render_firewall(eng.status()))
+    assert '<span class="dest">any IPv4 address</span>' in table
+    assert '<span class="dest">203.0.113.0/24</span>' in table
+    assert 'class="star"' not in table and 'class="key"' not in table   # no domains, no key
+    assert "learned" not in table
+
+
+def test_a_service_domain_explains_itself_on_hover(tmp_path):
+    eng = live_engine(tmp_path)
+    apply_ok(eng, [dict(op="add_rule", rule=dict(id="youtube", title="YouTube", service="youtube",
+                                                 domains=["example.org"]))])
+    table = allowed_table(render_firewall(eng.status()))
+    from html import escape
+    assert pill("youtube.com", escape(domain_reason("youtube.com"))) in table
+    assert pill("googlevideo.com", escape(domain_reason("googlevideo.com"))) in table
+    assert pill("example.org") in table                     # added by the owner: no tooltip
+    assert table.index("youtube.com") < table.index("example.org")   # Rule.all_domains() order
+    assert ">TCP ports 443, 80<" in table
+
+
+def test_used_shows_traffic_then_learned_addresses(tmp_path):
+    st = live_engine(tmp_path).status()
+    base = dict(enabled=True, devices=[], service=None, cidrs=[], protocol=None, ports=[443],
+                created_at="", source="", plain="x: y")
+    st["rules"] = [dict(base, id="a", title="A", domains=["a.com"], domain_count=1, learned_ips=5, bytes=2048),
+                   dict(base, id="b", title="B", domains=["b.com"], domain_count=1, learned_ips=1, bytes=0),
+                   dict(base, id="c", title="C", domains=[], cidrs=["198.51.100.0/24"], domain_count=0,
+                        learned_ips=0, bytes=0)]
+    table = allowed_table(render_firewall(st))
+    assert '2.0 KB<div class="used">5 addresses learned</div>' in table
+    assert '0 B<div class="used">1 address learned</div>' in table
+    assert table.count("learned") == 2
+
+
+def test_no_destination_and_paused_rules(tmp_path):
+    st = live_engine(tmp_path).status()
+    st["rules"] = [dict(enabled=False, devices=["kids-tablet"], service=None, cidrs=[], protocol="udp", ports=[],
+                        created_at="", source="", plain="x", id="a", title="A", domains=[], domain_count=0,
+                        learned_ips=0, bytes=0)]
+    table = allowed_table(render_firewall(st))
+    assert '<span class="dest">any address</span>' in table and ">any UDP port<" in table
+    assert ">kids-tablet<" in table and "Paused" in table
+
+
+def test_pills_and_tooltips_are_escaped(tmp_path, monkeypatch):
+    evil = '"><img src=x onerror=alert(1)>'
+    monkeypatch.setattr(web_module, "domain_reason", lambda d: evil)
+    st = live_engine(tmp_path).status()
+    st["rules"] = [dict(enabled=True, devices=[evil], service="youtube", cidrs=[evil], protocol=None, ports=[],
+                        created_at="", source="", plain="x", id="a", title=evil, domains=[evil, "youtube.com"],
+                        domain_count=2, learned_ips=0, bytes=0)]
+    html = render_firewall(st) + render_overview(st)
+    assert "<img" not in html and 'title=""' not in html
+    assert 'title="&quot;&gt;&lt;img src=x onerror=alert(1)&gt;"' in html
+
+
+def test_no_details_anywhere(tmp_path):
+    eng = live_engine(tmp_path)
+    apply_ok(eng, [NTP])
+    for html in (render_firewall(eng.status()), render_overview(eng.status())):
+        assert "Details" not in html and "/rule/" not in html
+    assert not hasattr(web_module, "render_rule")
+
+
+def test_wan_admin_is_never_listed_as_a_way_in_but_settings_still_shows_it(tmp_path):
+    eng = live_engine(tmp_path)
+    record = dict(eng._admin_settings(), wan_sources=["198.51.100.0/24"], wan_status_page=True)
+    (eng.store.dir / "init-confirmed").write_text(json.dumps({"admin": record}))
+    eng.config.wan_sources, eng.config.wan_status_page = ["198.51.100.0/24"], True
+    eng.sys.table = True                               # rules loaded: protecting
+    st = eng.status()
+    assert st["wan_admin"]["ssh_sources"] and st["wan_admin"]["status_page"]
+    for html in (render_firewall(st, firewall_admin(eng.settings_view())), render_overview(st)):
+        let_in = html.split("Let in from the internet", 1)[1]
+        assert "SSH with a key" not in html and "This status page" not in html and "Set by the owner" not in html
+        assert "198.51.100.0/24" not in let_in and NOTHING in let_in
+    settings = render_settings(eng.settings_view())
+    assert "With a key, from 198.51.100.0/24" in settings
+    assert "<dt>Status page from the internet side</dt><dd>On</dd>" in settings
+
+
+LINE = '<div class="sub let-in-line">{}</div>'
+
+
+def test_let_in_subtext_variants(tmp_path):
+    st = live_engine(tmp_path).status()
+    forwards = "Port forwards to devices on the LAN."
+    for ssh, page_on, extra in (("any address", True, " SSH and this website are reached on the gateway itself."),
+                                ("any address", False, " SSH is reached on the gateway itself."),
+                                (None, True, " This website is reached on the gateway itself."),
+                                (None, False, "")):
+        st["wan_admin"] = dict(st.get("wan_admin") or {}, ssh_sources=ssh, status_page=page_on)
+        html = render_firewall(st)
+        assert LINE.format(forwards + extra) in html, (ssh, page_on)
+        st["init_pending"] = True                       # rule 42: nothing about admin access
+        html = render_firewall(st)
+        assert LINE.format(forwards) in html and "gateway itself" not in html
+        st["init_pending"] = False
+
+
+def test_set_preview_uses_pills_from_typed_rules():
+    st = {"rules": [], "port_forwards": [], "wan_admin": {}}
+    typed = [dict(id="w", title="Windows", domains=WINDOWS, ports=[443]),
+             dict(id="t", title="Time", domains=["pool.ntp.org"], protocol="udp", ports=[123], devices=["pc"]),
+             dict(id="y", title="YouTube", service="youtube")]
+    switch = {"sets": [{"id": "s", "name": "S", "rules": ["Windows: all devices → microsoft.com and 6 more"],
+                        "typed_rules": typed, "set_hash": "h", "token": "t"}],
+              "in_force": None, "blocked": None, "base": "b", "expires": 1, "result": None, "error": None}
+    html = render_firewall(st, None, "protecting", switch)
+    preview = html.split('<div class="rs-set pv" data-set="s" hidden>', 1)[1]
+    for d in WINDOWS:
+        assert pill(d) in preview, d
+    assert " more" not in preview
+    assert ">UDP port 123<" in preview and ">pc<" in preview and ">All devices<" in preview
+    assert ">TCP ports 443, 80<" in preview and 'title="' in preview
+    assert "<th>Rule</th><th>Who</th><th>Where to</th><th>How</th></tr>" in preview
+
+
+def test_settings_intro_is_neutral():
+    html = render_settings(view())
+    assert "How this gateway is set up." in html and "AI can" not in html and "nor can this page" not in html

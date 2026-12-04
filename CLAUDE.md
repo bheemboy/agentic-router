@@ -313,8 +313,13 @@ working remotely over the WAN port.
 42. **While a switch-on is waiting for confirmation, no page states what it cannot know** (owner's
    decision of 30 Nov 2026). With `init-pending` present (`init_pending` in `status()` and
    `settings_view()`), the pages never say the firewall is off, never say settings are in force,
-   and never list admin access from the internet side from the last confirmed record: they say
+   and never state admin access from the internet side from the last confirmed record: they say
    "cannot say" and show the "Switch-on" item. A gateway that is simply off still says so.
+   The Firewall page and Overview list only port forwards under "Let in from the internet"
+   (owner's decision of 4 Dec 2026: the page is for colleagues); admin access from the WAN side
+   is shown on Settings, and on the Firewall page only as a line saying SSH and/or this website
+   are reached on the gateway itself, while in force and with no switch-on waiting. There is no
+   rule Details page: `/rule/...` answers 303 to `/firewall`, after the same checks as every page.
 
 ### Added for fw-agent reset
 43. **A reset is switch-off first, then deletion, and only a person at the command line starts it**

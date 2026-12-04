@@ -8,7 +8,7 @@ from fwagent.compiler import _domain_set_map, compile_dnsmasq, compile_nft, doma
 from fwagent.config import parse_config
 from fwagent.engine import Engine, EngineError, System
 from fwagent.policy import Policy, PolicyError, Store, apply_ops, validate_policy
-from fwagent.web import check_password, hash_password, render_overview, render_rule
+from fwagent.web import check_password, hash_password, render_firewall, render_overview
 
 YT = {"op": "add_rule", "rule": {"id": "youtube", "title": "YouTube", "service": "youtube"}}
 NTP = {"op": "add_rule", "rule": {"id": "ntp-global", "title": "NTP to ntp.global.net",
@@ -147,7 +147,7 @@ def test_web_renders_and_escapes(engine):
     pol["rules"][0]["title"] = "<script>alert(1)</script>"
     engine.store.policy_path.write_text(json.dumps(pol))
     st = engine.status()
-    html = render_overview(st) + (render_rule(st, "x", "") or "")
+    html = render_overview(st) + render_firewall(st)
     assert "<script>alert" not in html and "&lt;script&gt;" in html
 
 

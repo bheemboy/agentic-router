@@ -552,7 +552,7 @@ def test_no_page_offers_a_way_to_change_anything(tmp_path):
     eng, req, origin = _serve(tmp_path)
     done = apply_ok(eng, [YT])
     prop = eng.propose([NTP], "ntp", via="chat")
-    for path in ("/", "/history", "/blocked", "/raw", "/rule/youtube", f"/proposal/{prop['id']}"):
+    for path in ("/", "/history", "/blocked", "/raw", "/firewall", f"/proposal/{prop['id']}"):
         status, body, r = req("GET", path)
         assert status == 200 and "<form" not in body and "<button" not in body, path
         assert "form-action 'self'" in r.getheader("Content-Security-Policy")
@@ -609,7 +609,8 @@ def test_overview_shows_wan_access_and_its_warnings(tmp_path):
     st["wan_admin"] = {"ssh_sources": "198.51.100.0/24", "status_page": True, "config_differs": True,
                        "ssh_problem": "<b>passwords</b> still work"}
     html = render_overview(st)
-    assert "Admin access from the WAN side:</b> SSH with a key from 198.51.100.0/24; this status page." in html
+    # the access itself is for the owner (Settings); the overview keeps only the warnings
+    assert "Admin access from the WAN side" not in html and "198.51.100.0/24" not in html
     assert "not key-only" in html and "&lt;b&gt;passwords&lt;/b&gt; still work" in html and "<b>passwords" not in html
     assert "not in force yet" in html
 

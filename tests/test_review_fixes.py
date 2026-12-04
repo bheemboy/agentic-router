@@ -352,7 +352,7 @@ from types import SimpleNamespace
 from fwagent.compiler import compile_nft
 from fwagent.engine import NEEDS_REPAIR, UndoConflict
 from fwagent.policy import Policy, apply_ops
-from fwagent.web import _when, render_rule
+from fwagent.web import _when, render_firewall, render_overview
 
 
 class LiveFakeSystem(FakeSystem):
@@ -375,8 +375,9 @@ def test_proposed_timestamps_are_ignored_and_rendered_safely(eng):
     pol = json.loads(eng.store.policy_path.read_text())
     pol["rules"][0]["created_at"] = evil
     eng.store.policy_path.write_text(json.dumps(pol))
-    html = render_rule(eng.status(), "youtube", "")
-    assert "onerror" not in html and "unknown time" in html
+    st = eng.status()
+    html = render_firewall(st) + render_overview(st)
+    assert "onerror" not in html and "<img" not in html
     assert _when(evil) == "unknown time" and _when("<script>") == "unknown time"
 
 
