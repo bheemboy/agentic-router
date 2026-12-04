@@ -1,5 +1,5 @@
 [Unit]
-Description=Agentic Router status page (view-only; LAN, and the WAN port if switched on)
+Description=Agentic Router status page (LAN, and the WAN port if switched on)
 After=network-online.target dnsmasq.service
 Wants=network-online.target
 

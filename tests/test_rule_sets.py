@@ -889,3 +889,143 @@ def test_chat_set_proposals_count_toward_the_flood_limit(chat_eng):
         assert "Error" not in call(s, "propose_save_rule_set", {"set_id": f"s{i}", "name": f"S{i}", "rules": [CID]})
     assert "already waiting" in call(s, "propose_save_rule_set", {"set_id": "x", "name": "X", "rules": [CID]})
     assert "already waiting" in call(s, "propose_delete_rule_set", {"set_id": "s0"})
+
+
+# ================================================================ final review fixes
+DEV_RULE = {"id": "laptop-web", "title": "Laptop web", "devices": ["laptop"], "domains": ["example.com"],
+            "ports": [443]}
+LAPTOP = {"name": "laptop", "mac": "02:00:00:00:00:0a"}
+
+
+def fp_cfg(tmp_path, **extra):
+    body = raw(tmp_path, devices=[dict(LAPTOP)])
+    for key, value in extra.items():
+        if key in ("network", "admin"):
+            body[key] = {**body.get(key, {}), **value}
+        else:
+            body[key] = value
+    return parse_config(body)
+
+
+FP_RULES = (Rule.from_dict(CID), Rule.from_dict(DEV_RULE), Rule.from_dict(TIME))
+
+
+@pytest.mark.parametrize("extra", [
+    {"log_blocked": False},
+    {"admin": {"tcp_ports": [22, 2222], "web_port": 9090}},
+    {"admin": {"wan_sources": "any", "wan_status_page": True}},
+    {"devices": [dict(LAPTOP), {"name": "printer", "mac": "02:00:00:00:00:0b", "ip": "192.168.10.9"}]},
+    {"network": {"dhcp_range": {"start": "192.168.10.50", "end": "192.168.10.60"}}},
+    {"network": {"lan_address": "192.168.10.254/24"}},
+    {"network": {"upstream_dns": ["8.8.8.8"]}},
+])
+def test_the_fingerprint_ignores_settings_the_rules_do_not_use(tmp_path, extra):
+    assert rulesets.config_fingerprint(FP_RULES, fp_cfg(tmp_path)) == \
+        rulesets.config_fingerprint(FP_RULES, fp_cfg(tmp_path, **extra))
+
+
+@pytest.mark.parametrize("extra", [
+    {"allow_quic": True},                                                       # CID is TCP 443
+    {"devices": [{**LAPTOP, "mac": "02:00:00:00:00:0c"}]},                      # the rule's own device
+    {"network": {"lan_interface": "eth9"}},                                     # every rule line names it
+])
+def test_the_fingerprint_follows_settings_the_rules_use(tmp_path, extra):
+    assert rulesets.config_fingerprint(FP_RULES, fp_cfg(tmp_path)) != \
+        rulesets.config_fingerprint(FP_RULES, fp_cfg(tmp_path, **extra))
+
+
+def test_the_fingerprint_follows_the_rules_and_ignores_their_order(tmp_path):
+    c = fp_cfg(tmp_path)
+    assert rulesets.config_fingerprint(FP_RULES, c) == rulesets.config_fingerprint(tuple(reversed(FP_RULES)), c)
+    assert rulesets.config_fingerprint(FP_RULES, c) != rulesets.config_fingerprint(FP_RULES[:2], c)
+
+
+def test_a_routine_settings_change_keeps_saved_sets_usable(sw):
+    saved(sw, "a", "A", [CID])
+    sw.config.log_blocked = False
+    sw.config.admin_tcp_ports = [22, 2222]
+    assert sw.rule_sets()["sets"][1]["needs_saving_again"] is False
+    switch(sw, "a")
+    assert rule_ids(sw) == ["cid-services"]
+
+
+def test_rule_sets_report_typed_rules_that_save_back_exactly(eng):
+    saved(eng, "a", "A", [CID, TIME])
+    listed = {s["id"]: s for s in eng.rule_sets()["sets"]}
+    assert listed["no-rules"]["typed_rules"] == [] and listed["no-rules"]["needs_saving_again"] is False
+    typed = listed["a"]["typed_rules"]
+    assert [r["id"] for r in typed] == ["cid-services", "time-sync"]
+    assert all(not (set(r) & {"created_at", "source"}) for r in typed)
+    assert listed["a"]["rules"] and all(isinstance(x, str) for x in listed["a"]["rules"])   # still the plain text
+    json.dumps(listed)
+    before = rulesets.load(eng.config.sets_dir, "a", eng.config)
+    eng.approve_set_change(eng.propose_set_save("b", "B", typed)["id"], "owner")
+    assert rulesets.comparable(rulesets.load(eng.config.sets_dir, "b", eng.config).rules) == \
+        rulesets.comparable(before.rules)
+
+
+def test_rule_sets_mark_a_set_that_must_be_saved_again(eng, capsys):
+    saved(eng, "a", "Hub A", [CID])
+    assert eng.rule_sets()["sets"][1]["needs_saving_again"] is False
+    eng.config.allow_quic = True
+    listed = {s["id"]: s for s in eng.rule_sets()["sets"]}
+    assert listed["a"]["needs_saving_again"] is True and listed["no-rules"]["needs_saving_again"] is False
+    cli.cmd_status(eng, False)
+    assert "Hub A (save again first)" in capsys.readouterr().out
+
+
+def test_a_page_switch_history_entry_names_the_set(sw):
+    saved(sw, "fr-1-4", "FR 1.4 Hub Rules", [CID])
+    entry = switch(sw, "fr-1-4")
+    for e in (entry, sw.store.history()[-1]):
+        assert e["kind"] == "switch" and e["set_id"] == "fr-1-4" and e["set_name"] == "FR 1.4 Hub Rules"
+
+
+def test_propose_extra_fields_are_an_allow_list(sw):
+    for bad in ({"id": "x"}, {"base_hash": "x"}, {"ops": []}, {"anything": 1}):
+        with pytest.raises(ValueError):
+            sw.propose([add(CID)], "x", _extra=bad)
+    assert sw.store.list_proposals() == []
+
+
+def sets_instructions(e):
+    s = _mcp_tools(e)
+    text = s.instructions if hasattr(s, "instructions") else s._mcp_server.instructions
+    return text.split("Saved rule sets:", 1)[1]
+
+
+def test_chat_instructions_say_the_owner_approves_a_set_at_the_gateway(eng):
+    pytest.importorskip("mcp")
+    part = sets_instructions(eng)                     # chat_can_apply is off
+    assert "apply_change" not in part and "fw-agent approve" in part and "list_rule_sets" in part
+
+
+def test_chat_instructions_say_apply_change_when_chat_can_apply(chat_eng):
+    pytest.importorskip("mcp")
+    part = sets_instructions(chat_eng)
+    assert "apply_change" in part and "fw-agent approve" not in part and "list_rule_sets" in part
+
+
+def test_a_dry_run_removes_its_sets_copy_at_exit(cfg, tmp_path, monkeypatch):
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text(yaml.safe_dump(raw(tmp_path)))
+    rulesets.write(tmp_path / "sets", make_set("a", "A", [CID]))
+    at_exit = []
+    monkeypatch.setattr(cli.atexit, "register", lambda fn, *a, **k: at_exit.append((fn, a, k)))
+    eng = cli.make_engine(dry_args(cfg_file))
+    copy = Path(eng.config.sets_dir)
+    assert (copy / "a.json").exists() and at_exit
+    for fn, a, k in at_exit:
+        fn(*a, **k)
+    assert not copy.exists() and (tmp_path / "sets" / "a.json").exists()
+
+
+def test_a_dry_run_copes_with_any_copy_error(cfg, tmp_path, monkeypatch):
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text(yaml.safe_dump(raw(tmp_path)))
+
+    def broken(*a, **k):
+        raise OSError("disk trouble")
+    monkeypatch.setattr(cli.shutil, "copytree", broken)
+    eng = cli.make_engine(dry_args(cfg_file))
+    assert Path(eng.config.sets_dir) != tmp_path / "sets"

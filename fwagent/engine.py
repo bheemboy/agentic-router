@@ -806,10 +806,17 @@ class Engine:
                 if owner != lease["mac"]:
                     raise PolicyError(f"{hostname} is leased at {addr} by {lease['mac']}")
 
+    # The only extra fields a proposal may carry: a rule-set switch's kind and what it is bound to.
+    PROPOSAL_EXTRAS = frozenset({"kind", "set_id", "set_name", "set_file_hash", "config_fingerprint"})
+
     def propose(self, ops: list[dict], summary: str, command: str = "", via: str = "cli",
                 expected_base: Policy | None = None, _extra: dict | None = None) -> dict:
         if not isinstance(ops, list) or not ops:
             raise PolicyError("a change needs at least one operation")
+        extra = dict(_extra or {})
+        unknown = sorted(set(extra) - self.PROPOSAL_EXTRAS)
+        if unknown:  # never a way to override the fields computed below
+            raise ValueError(f"unknown proposal fields: {unknown}")
         command = clean_text(command, 500)
         with self._lock():
             self._reload_config()  # describe and check against the settings as they are now
@@ -825,6 +832,7 @@ class Engine:
                 warnings.append("LAN link is down or unavailable; address use on the wire cannot be verified.")
         self._check_compiles(after)
         prop = {
+            **extra,  # e.g. a rule-set switch's kind and set binding, saved with it in one write
             "id": new_id(),
             "created_at": now_iso(),
             "summary": clean_text(summary, 300) or "(no summary)",
@@ -836,7 +844,6 @@ class Engine:
             "diff": describe_diff(before, after),
             "warnings": warnings,
             "state": "waiting",  # waiting -> applied | discarded
-            **(_extra or {}),  # e.g. a rule-set switch's kind and set binding, saved with it in one write
         }
         self.store.save_proposal(prop)
         return prop
@@ -1027,15 +1034,22 @@ class Engine:
         return entry
 
     def rule_sets(self) -> dict:
-        """The saved sets, which one the live rules match (None: none) and files left out. Never raises."""
+        """The saved sets, which one the live rules match (None: none) and files left out. Never raises.
+        Each set has its rules in plain English (`rules`), as the typed rule objects
+        `propose_set_save` takes (`typed_rules`, to save it again exactly), and whether the current
+        settings would make something different of them than when it was saved
+        (`needs_saving_again`: switching to it is refused until it is saved again)."""
         try:
             sets, problems = rulesets.load_all(self.config.sets_dir, self.config)
             current = rulesets.in_force(self.policy(), sets)
+            out = [{"id": s.id, "name": s.name, "rules": [describe_rule(r, full=True) for r in s.rules],
+                    "typed_rules": rulesets._rule_dicts(s.rules),
+                    "needs_saving_again": s.id != rulesets.EMPTY_ID
+                    and rulesets.config_fingerprint(s.rules, self.config) != s.config_fingerprint}
+                   for s in sets]
         except Exception as e:  # status must never fail because of the sets folder
             return {"sets": [], "in_force": None, "problems": [f"the rule sets could not be read ({e})"]}
-        return {"sets": [{"id": s.id, "name": s.name, "rules": [describe_rule(r, full=True) for r in s.rules]}
-                         for s in sets],
-                "in_force": current.id if current else None, "problems": problems}
+        return {"sets": out, "in_force": current.id if current else None, "problems": problems}
 
     # ------------------------------------------------------------ rule sets: switching (status page)
     # A switch replaces the live allow rules with a saved set's. It is a `replace_all` proposal of
@@ -1161,8 +1175,8 @@ class Engine:
             raise EngineError(self.RULES_CHANGED)
         prop = self.propose([{"op": "replace_all", "rules": rulesets._rule_dicts(s.rules)}],
                             f"Switched to {s.name}", via="status page",
-                            _extra={"kind": "switch", "set_id": s.id, "set_file_hash": file_hash,
-                                    "config_fingerprint": s.config_fingerprint})
+                            _extra={"kind": "switch", "set_id": s.id, "set_name": s.name,
+                                    "set_file_hash": file_hash, "config_fingerprint": s.config_fingerprint})
         try:
             if prop["base_hash"] != shown_hash:
                 raise EngineError(self.RULES_CHANGED)
@@ -1265,6 +1279,8 @@ class Engine:
                     "applied_origin": origin if origin in ("chat", "page") else "human",
                     "applied_side": side if side in ("lan", "wan") else "unknown",
                 }
+                if kind == "switch":  # which set, for the page and the Activity record
+                    entry.update(kind="switch", set_id=prop.get("set_id"), set_name=prop.get("set_name"))
                 self.store.append_history(entry)
                 prop["applied"] = True
                 prop["state"] = "applied"

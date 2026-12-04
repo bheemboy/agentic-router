@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from collections import Counter
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -170,10 +171,19 @@ def in_force(policy: Policy, sets: list[RuleSet]) -> RuleSet | None:
     return None
 
 
+def _contributed(with_rules: str, without: str) -> list[str]:
+    """The lines of `with_rules` beyond those of `without`, as a sorted multiset difference."""
+    return sorted((Counter(with_rules.splitlines()) - Counter(without.splitlines())).elements())
+
+
 def config_fingerprint(rules, config: Config) -> str:
-    """What the gateway's settings add to these rules: the whole-policy compile of a policy holding
-    only these rules (no LAN records, no forwards) under `config`, hashed. It covers allow_quic,
-    device MACs and anything the compiler adds later."""
-    policy = Policy(rules=sorted(rules, key=lambda r: r.id))
-    text = compile_nft(policy, config) + "\0" + compile_dnsmasq(policy, config)
+    """What the gateway's settings make of these rules, and nothing else: the lines the rules add to
+    the compiled nft and dnsmasq output (a policy holding only these rules, compared with an empty
+    policy under the same `config`), hashed. It follows allow_quic, the MACs of the devices the
+    rules name and the port names in rule lines, but not protected or admin rules, unrelated
+    devices or DHCP settings, so a routine settings change leaves saved sets usable. Pure."""
+    policy, empty = Policy(rules=sorted(rules, key=lambda r: r.id)), Policy()
+    nft = _contributed(compile_nft(policy, config), compile_nft(empty, config))
+    dns = _contributed(compile_dnsmasq(policy, config), compile_dnsmasq(empty, config))
+    text = json.dumps({"nft": nft, "dnsmasq": dns}, sort_keys=True)
     return hashlib.sha256(text.encode()).hexdigest()

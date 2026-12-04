@@ -58,12 +58,20 @@ Workflow:
 4. Use check_proposal to see whether it was approved and applied."""
 
     saved = [x["name"] for x in engine.rule_sets()["sets"]]
+    if cfg.chat_can_apply:
+        set_approval = "then, only after the user says yes, apply_change"
+    else:
+        set_approval = ("then the user approves it by running `fw-agent approve <proposal id>` on the "
+                        "gateway; you cannot approve it yourself")
     sets_text = f"""
 Saved rule sets: {", ".join(saved) if saved else "(none yet)"}.
 Rule sets hold only outbound allow rules, never port forwards, DHCP reservations or DNS names.
-Saving or deleting one needs the user's yes, like any change (propose_save_rule_set,
-propose_save_live_rules_as_set, propose_delete_rule_set, then apply_change). Switching to a set is
-done by the user on the status page, or by a normal replace_all proposal."""
+Saving or deleting one needs the user's yes (propose_save_rule_set, propose_save_live_rules_as_set,
+propose_delete_rule_set, {set_approval}).
+Switching to a set is done by the user on the status page, or by a normal replace_all proposal.
+A set marked needs_saving_again in list_rule_sets was saved under different gateway settings and
+can't be switched to until it is saved again. To re-save a set exactly, pass its typed_rules from
+list_rule_sets to propose_save_rule_set unchanged."""
 
     mcp = FastMCP("fwagent", instructions=system_prompt(cfg, engine.policy()) + "\n" + workflow + "\n" + sets_text)
 
@@ -147,7 +155,9 @@ done by the user on the status page, or by a normal replace_all proposal."""
 
     @mcp.tool()
     def list_rule_sets() -> str:
-        """Saved rule sets (named lists of outbound allow rules), which one the live rules match, and any files left out."""
+        """Saved rule sets (named lists of outbound allow rules), which one the live rules match, and any files left out.
+        Each set has its rules in plain English (rules), as rule objects to pass back to
+        propose_save_rule_set unchanged (typed_rules), and needs_saving_again."""
         return json.dumps(engine.rule_sets(), indent=1)
 
     @mcp.tool()

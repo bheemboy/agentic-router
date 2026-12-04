@@ -1,9 +1,8 @@
-"""View-only status page. Shows what the firewall enforces, in plain English.
+"""The status page. Shows what the firewall enforces, in plain English.
 
-Nothing on this page can change anything, with one exception: while the admin sets
-status_page_can_switch_sets, the Firewall page can switch the allow rules to a saved rule set, through
-exactly one POST address guarded by a page token and an origin check. Everything else answers GET
-only. Other changes are made by an agent in chat or with the CLI. It listens on the LAN port, and on
+It is view-only, with one exception: while the admin sets status_page_can_switch_sets, the Firewall
+page can switch the allow rules to a saved rule set, through exactly one POST address guarded by the
+password, a page token and an origin check. Everything else answers GET only. Other changes are made by an agent in chat or with the CLI. It listens on the LAN port, and on
 the WAN port too when the admin sets admin.wan_status_page (each listener is tied to its own network
 port).
 """
@@ -333,6 +332,8 @@ TOKEN_SECONDS = 600
 FORM_FIELDS = ("set", "base", "expires", "set_hash", "token")
 NEEDS_SCRIPT = "Switching rule sets needs this page's script."
 STILL_IN_FORCE = "The previous rules are still in force."
+SAVE_AGAIN = ("Gateway settings have changed since this set was saved. It must be saved again "
+              "(in chat or with fw-agent) before it can be applied.")
 RESTORE_FAILED = "Putting the previous rules back also failed. Run fw-agent repair on the gateway."
 NOT_FROM_PAGE = "This request did not come from this page."
 OUT_OF_DATE = "This page is out of date. Reload it and try again."
@@ -375,7 +376,8 @@ function show(){var v=sel.value,pv=v!==cur;
 document.getElementById('rs-live').hidden=pv;
 each('.rs-set',function(x){x.hidden=!pv||x.getAttribute('data-set')!==v;});
 var now=document.getElementById('rs-now'),stays=document.getElementById('rs-stays');
-if(now)now.hidden=pv;if(stays)stays.hidden=!pv;go.hidden=!pv;hideAsks();}
+var can=false;each('.rs-ask',function(x){if(x.getAttribute('data-set')===v)can=true;});
+if(now)now.hidden=pv;if(stays)stays.hidden=!pv;go.hidden=!pv||!can;hideAsks();}
 sel.addEventListener('change',show);
 go.addEventListener('click',function(){hideAsks();each('.rs-ask',function(x){if(x.getAttribute('data-set')===sel.value)x.hidden=false;});});
 each('.rs-cancel',function(b){b.addEventListener('click',hideAsks);});
@@ -410,13 +412,15 @@ def _switch_card(live_table: str, switch: dict, protecting: bool, init_pending: 
     options = '<option value="" selected>Unsaved changes</option>' if current is None else ""
     for s in sets:
         sel = " selected" if s["id"] == current else ""
-        options += f'<option value="{escape(str(s["id"]))}"{sel}>{escape(str(s["name"]))}</option>'
+        label = str(s["name"]) + (" (save again first)" if s.get("needs_saving_again") else "")
+        options += f'<option value="{escape(str(s["id"]))}"{sel}>{escape(label)}</option>'
     host = escape(os.uname().nodename)
     forms = tables = ""
     for s in sets:
         sid, name = escape(str(s["id"])), escape(str(s["name"]))
-        tables += f'<div class="rs-set pv" data-set="{sid}" hidden>{_set_table(s.get("rules") or [])}</div>'
-        if s["id"] == current:
+        stale = f'<div class="rs-line">{escape(SAVE_AGAIN)}</div>' if s.get("needs_saving_again") else ""
+        tables += f'<div class="rs-set pv" data-set="{sid}" hidden>{stale}{_set_table(s.get("rules") or [])}</div>'
+        if s["id"] == current or s.get("needs_saving_again"):  # no Apply for a set that must be saved again
             continue
         hidden = "".join(f'<input type="hidden" name="{k}" value="{escape(str(v))}">' for k, v in (
             ("set", s["id"]), ("base", switch.get("base", "")), ("expires", switch.get("expires", "")),
@@ -662,6 +666,8 @@ def host_allowed(hosts: list[str], here: str, port: int, scheme: str) -> bool:
 
 
 VIEW_ONLY = "This page is view-only. Changes are made with fw-agent on the gateway."
+VIEW_ONLY_EXCEPT_SETS = ("This page is view-only, except for switching rule sets on the Firewall page. "
+                         "Other changes are made with fw-agent on the gateway.")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -684,12 +690,20 @@ class Handler(BaseHTTPRequestHandler):
             return self._view_only
         raise AttributeError(name)
 
+    def _switching(self) -> bool:
+        """Whether the setting allows rule-set switching, as last read (for wording only)."""
+        try:
+            return self.server.engine.config.status_page_can_switch_sets is True
+        except Exception:
+            return False
+
     def _view_only(self) -> None:
-        data = b"" if self.command == "HEAD" else VIEW_ONLY.encode()
+        text = VIEW_ONLY_EXCEPT_SETS if self._switching() else VIEW_ONLY
+        data = b"" if self.command == "HEAD" else text.encode()
         self.send_response(405)
         self.send_header("Allow", "GET")
         self.send_header("Content-Type", "text/plain; charset=utf-8")
-        self.send_header("Content-Length", str(len(VIEW_ONLY.encode())) if self.command == "HEAD" else str(len(data)))
+        self.send_header("Content-Length", str(len(text.encode())) if self.command == "HEAD" else str(len(data)))
         self.end_headers()
         self.wfile.write(data)
 
@@ -780,7 +794,11 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def _error(self, e: Exception, code: int) -> None:
-        self._send(page("Problem", "", f'<div class="banner" {RED}>{escape(str(e))}</div><p><a href="/">Back to overview</a></p>'), code)
+        self._send(self._bare("Problem", f'<div class="banner" {RED}>{escape(str(e))}</div><p><a href="/">Back to overview</a></p>'), code)
+
+    def _bare(self, title: str, body: str) -> str:
+        """A page outside the menu (problem, not found), with the same header as the others."""
+        return page(title, "", body, switching=self._switching())
 
     # ---- pages
     def do_GET(self):
@@ -835,10 +853,9 @@ class Handler(BaseHTTPRequestHandler):
         if len(ids) != 1 or not re.fullmatch(r"[a-f0-9]{8,32}", ids[0]):
             return None
         e = self.engine._entry(ids[0])
-        summary = str((e or {}).get("summary") or "")
         if (e and e.get("status") == "confirmed" and e.get("applied_origin") == "page"
-                and summary.startswith("Switched to ")):
-            return f"{summary[len('Switched to '):]} is active."
+                and e.get("kind") == "switch" and isinstance(e.get("set_name"), str)):
+            return f"{e['set_name']} is active."
         return None
 
     def _firewall(self, result: str | None = None, error: str | None = None, code: int = 200) -> None:
@@ -949,7 +966,7 @@ class Handler(BaseHTTPRequestHandler):
         if m := re.fullmatch(r"/rule/([a-z0-9\-]{1,41})", path):
             raw = eng.sys.run(["nft", "list", "table", "inet", "fwagent"], check=False, mutating=False)
             body = render_rule(eng.status(), m.group(1), raw)
-            return self._send(self._page("Rule", "firewall", body) if body else page("Not found", "", "<p>No such rule.</p>"), 200 if body else 404)
+            return self._send(self._page("Rule", "firewall", body) if body else self._bare("Not found", "<p>No such rule.</p>"), 200 if body else 404)
         if path in ("/firewall", "/port-forwarding", "/rdp"):
             return self._firewall(result=self._switched_message(urlparse(self.path).query))
         if m := re.fullmatch(r"/(?:network|dhcp|lan|dns)|/(?:network|dns)/lookup/([A-Za-z0-9.-]{1,253})", path):
@@ -982,10 +999,10 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 prop = eng.store.load_proposal(m.group(1))
             except PolicyError:
-                return self._send(page("Not found", "", "<p>No such proposal.</p>"), 404)
+                return self._send(self._bare("Not found", "<p>No such proposal.</p>"), 404)
             is_open = any(p["id"] == prop["id"] for p in eng.open_proposals())
             return self._send(self._page("Proposed change", "overview", render_proposal(prop, is_open)))
-        self._send(page("Not found", "", "<p>Not found.</p>"), 404)
+        self._send(self._bare("Not found", "<p>Not found.</p>"), 404)
 
 
 def rulesets_id_ok(set_id: str) -> bool:

@@ -414,3 +414,59 @@ def test_failed_restore_says_repair_is_needed(srv):
     assert status == 409 and srv.eng.store.history()[-1]["status"] == "needs_repair"
     assert STILL not in body
     assert "Putting the previous rules back also failed. Run fw-agent repair on the gateway." in body
+
+
+# ---------------------------------------------------------------- final review fixes
+
+def test_a_set_that_must_be_saved_again_is_marked_and_offers_no_apply(srv):
+    saved(srv.eng, "a-set", "Alpha", [CID])
+    saved(srv.eng, "b-set", "Beta", [TIME])
+    old_fields = srv.form_for("a-set")
+    srv.body["allow_quic"] = True                     # config edited: CID's TCP 443 now adds UDP 443
+    srv.setting(True)
+    status, body, _ = srv.get()
+    assert status == 200
+    options = re.findall(r'<option value="([^"]*)"( selected)?>([^<]*)</option>', body)
+    assert ("a-set", "Alpha (save again first)") in [(v, n) for v, _, n in options]
+    assert ("b-set", "Beta") in [(v, n) for v, _, n in options]      # UDP 123: allow_quic adds nothing
+    f = forms(body)
+    assert "a-set" not in f and "b-set" in f
+    assert re.search(r'data-set="a-set" hidden>.*?Gateway settings have changed since this set was saved',
+                     body, re.S)
+    status, body, _ = srv.post(old_fields)            # the engine's own check still refuses it
+    assert status in (403, 409) and srv.eng.policy().rules == []
+
+
+def test_the_switched_message_names_the_set(srv):
+    saved(srv.eng, "a-set", "Alpha", [CID])
+    status, _, r = srv.post(srv.form_for("a-set"))
+    assert status == 303
+    last = srv.eng.store.history()[-1]
+    assert last["kind"] == "switch" and last["set_name"] == "Alpha"
+    srv.eng.store.update_history(last["id"], summary="something else")
+    status, body, _ = srv.get(r.getheader("Location"))
+    assert "Alpha is active." in body
+
+
+def test_refusals_and_problem_pages_say_rule_sets_can_be_switched(srv, monkeypatch):
+    status, body, _ = srv.post({}, path="/")
+    assert status == 405 and "view-only" in body and "rule set" in body
+    status, body, _ = srv.get("/nowhere")
+    assert status == 404 and "View only, except rule sets" in body
+
+    def broken():
+        raise web.EngineError("state unreadable")
+    monkeypatch.setattr(srv.server.engine, "status", broken)
+    status, body, _ = srv.get("/")
+    assert status == 409 and "View only, except rule sets" in body
+
+
+def test_refusals_say_view_only_when_switching_is_off(tmp_path):
+    s = Served(tmp_path, switching=False)
+    try:
+        status, body, _ = s.post({}, path="/")
+        assert status == 405 and "view-only" in body and "rule set" not in body
+        status, body, _ = s.get("/nowhere")
+        assert status == 404 and "View only</span>" in body
+    finally:
+        s.close()

@@ -241,8 +241,9 @@ what your network is allowed to reach. It's reachable only from the LAN unless y
 
 A rule set is a named copy of your allow rules (what devices may reach on the internet). It does not
 include port forwards, DHCP reservations or local DNS names. Save one by asking in chat, for
-example "save the current rules as FR 1.5". You say yes, like any change, but saving or deleting a
-set never changes the rules in force. You can also save a list of rules you describe, and delete a
+example "save the current rules as FR 1.5". You approve it like a change: in chat if
+`chat_can_apply` is on, otherwise by running `fw-agent approve <id>` on the gateway. Saving or
+deleting a set never changes the rules in force. You can also save a list of rules you describe, and delete a
 set. Sets are files in `/var/lib/fwagent-sets`, and they survive `fw-agent reset`. "No rules (block
 everything)" is built in and always there.
 
@@ -255,8 +256,11 @@ the command line to approve it. Leave it off unless you want that.
 
 A switch takes effect at once. The gateway then checks that its rules are loaded, routing is on and
 the DNS service is running; if not, the previous rules are put back. It refuses if the rules or the
-set changed since the page was opened, or if gateway settings changed since the set was saved (save
-it again). Switches are in the Activity page and can be undone like any change.
+set changed since the page was opened, or if gateway settings that change what the set's rules do
+(for example `allow_quic`, or the MAC address of a device a rule names) changed since it was saved.
+Such a set shows as "(save again first)" on the page and in `fw-agent status`; ask in chat to save
+it again. Other settings changes, and `fw-agent init`, leave saved sets usable. Switches are in the
+Activity page and can be undone like any change.
 
 ### DHCP reservations and local DNS in chat
 

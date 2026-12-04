@@ -170,9 +170,10 @@ working remotely over the WAN port.
    removed (`describe_rule(full=True)`, `_rule_changes`). Short forms are for the overview only.
 4n. **Config permissions are strict types** (`config._bool`): a quoted "false" is an error, not true.
 5. **Validation runs on the whole resulting policy**, not just the new op.
-6. Anything rendered in `web.py` is HTML-escaped. The status page answers GET only, except one POST
-   (`/firewall/rule-set`, rule 44) that works only while `status_page_can_switch_sets` is true; every
-   other method and address gets 405. Nothing else on it changes state, and viewing it changes nothing.
+6. Anything rendered in `web.py` is HTML-escaped. The status page answers GET, plus a POST to exactly
+   one address (`/firewall/rule-set`, rule 44); every other method and address gets 405. That POST
+   is refused with 403 (after the password check) unless `status_page_can_switch_sets` is true at
+   that moment. Nothing else on it changes state, and viewing it changes nothing.
    Page requests read through their own `Engine` object, separate from the recovery loop's.
 7. Generated files are written to a temp path, checked (`nft -c`, `dnsmasq --test`), then moved.
 8. Keep `compiler.py` deterministic and side-effect-free; system calls belong in `engine.System`.
@@ -349,13 +350,24 @@ working remotely over the WAN port.
      loaded, a stale page is refused (live rules, set file), and the set's `config_fingerprint` must
      match what the current config compiles from its rules ("Gateway settings have changed since
      this set was saved; save it again."), so an approval covers what is enforced (rule 28).
+   - `config_fingerprint` covers only what the set's rules contribute: the sorted multiset of nft
+     lines and of dnsmasq lines that a policy holding only those rules compiles to beyond those of
+     an empty policy, under the same config (`rulesets.config_fingerprint`, pure). Protected and
+     admin rules, unrelated devices and DHCP settings are left out, so `fw-agent init` reloads and
+     routine settings edits don't make saved sets unusable; allow_quic, the MACs of devices the
+     rules name and the port names in rule lines are in. `rule_sets()` reports a mismatch as
+     `needs_saving_again`; the page then offers no Apply for that set and `status` marks it, but
+     the check under the lock is the guard. `rule_sets()` also returns each set's `typed_rules`
+     (engine fields stripped) so chat can save a set again exactly.
    - No rollback timer: the switch is kept only if the keep checks pass (rules loaded, routing on,
      dnsmasq active); otherwise the existing restore path puts the old rules back (`failed`, or
      `needs_repair` if that fails too). The proposal is always discarded afterwards.
    - The one POST needs the password, one `Host` header naming the arrival address, an `Origin` (or
      `Referer`) naming this page, and a token (HMAC over base hash, set hash, set id and expiry, valid
-     600 s), with exactly the expected fields. History records `via` `status page` and
-     `approved_by` `status page from <address>`.
+     600 s), with exactly the expected fields. History records `via` `status page`,
+     `approved_by` `status page from <address>`, and `kind` `switch` with `set_id` and `set_name`.
+   - `Engine.propose(_extra=...)` takes only `PROPOSAL_EXTRAS` (a switch's kind and set binding) and
+     can never override the fields it computes.
 
 ## Conventions
 - Python 3.11+, standard library first. Runtime deps are only PyYAML (+ optional `anthropic`, `mcp`).

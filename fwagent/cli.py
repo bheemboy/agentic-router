@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import argparse
+import atexit
 import getpass
 import ipaddress
 import json
@@ -54,10 +55,12 @@ def make_engine(args) -> Engine:
                 pass
         # The saved rule sets get a copy of their own, outside the sandbox state folder (which a
         # reset empties), so a dry run can save and delete sets without touching the real ones.
+        # Nothing of the real sets is worth keeping in it, so it is removed when the run ends.
         sets_copy = Path(tempfile.mkdtemp(prefix="fwagent-dryrun-sets-"))
+        atexit.register(shutil.rmtree, sets_copy, ignore_errors=True)
         try:
             shutil.copytree(Path(config.sets_dir), sets_copy, dirs_exist_ok=True)
-        except (PermissionError, FileNotFoundError):
+        except OSError:  # unreadable or missing: the dry run starts with no saved sets
             pass
         config.sets_dir = sets_copy
         config.state_dir = sandbox
@@ -187,7 +190,8 @@ def wan_admin_lines(wa: dict) -> list[str]:
 def page_lines(st: dict, cfg) -> list[str]:
     """Where the status page is, and the certificate fingerprint to compare on first visit."""
     page = st.get("page") or {}
-    out = [f"Status page: {page.get('scheme', 'http')}://{cfg.lan_ip}:{cfg.web_port}/ (view-only)"]
+    mode = "view-only, except rule sets" if getattr(cfg, "status_page_can_switch_sets", False) is True else "view-only"
+    out = [f"Status page: {page.get('scheme', 'http')}://{cfg.lan_ip}:{cfg.web_port}/ ({mode})"]
     if page.get("fingerprint"):
         out.append(f"  its certificate fingerprint (SHA-256): {page['fingerprint']}")
     return out
@@ -198,7 +202,7 @@ def rule_set_lines(rs: dict) -> list[str]:
     names = {x["id"]: x["name"] for x in rs.get("sets", [])}
     now = names.get(rs.get("in_force"), "Unsaved changes") if rs.get("in_force") else "Unsaved changes"
     out = [f"Rule sets: {now}"]
-    saved = [x["name"] for x in rs.get("sets", [])]
+    saved = [x["name"] + (" (save again first)" if x.get("needs_saving_again") else "") for x in rs.get("sets", [])]
     if saved:
         out.append("  Saved: " + ", ".join(saved))
     out += [f"  ! {p}" for p in rs.get("problems", [])]
