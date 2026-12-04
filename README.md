@@ -136,6 +136,12 @@ get in, or it can't check, it refuses and shows the lines from step 2. It never 
 SSH server itself. The WAN port needs to be connected and have its address for this check, so
 `init` and changes are refused while it has none.
 
+The check asks about `root` and every person's account (user number 1000 or more, except
+`nobody`), so a `Match User` or `Match Group` block that lets one account use a password from the
+WAN side is refused too. It can only ask about accounts the gateway can list: system accounts below
+1000 are not asked about, and nor are directory accounts (LDAP, sssd) that the gateway doesn't list.
+Don't give any of those a password exception.
+
 Things to know:
 - **An address list can lock you out.** If you list addresses and later connect from a different
   one, the firewall drops you before your key is looked at. `any` relies on the key alone.

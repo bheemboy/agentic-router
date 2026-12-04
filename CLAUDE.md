@@ -276,7 +276,9 @@ working remotely over the WAN port.
    activation and a reload alike. `apply` and `repair` refuse (`_refuse_if_admin_changed`) when
    config.yaml differs, so an ordinary change can never switch admin access on, off or elsewhere.
 37. **WAN SSH needs a key-only SSH server.** `_preflight` refuses unless `sshd -T` (for real and
-   stand-in WAN-side addresses of both families) reports no way in without a key, and the running
+   stand-in WAN-side addresses of both families, and for root and every account with a user number
+   of 1000 or more except nobody (65534) that the system can list, because `Match User`/`Group` can differ per account)
+   reports no way in without a key, and the running
    server offers only `publickey`. "Could not check" refuses, and that includes a WAN port with
    no address yet (no running server to ask). With `wan_status_page`, `_preflight` also refuses
    when anything other than the `fwagent-web` service (matched by process id, not by name) is

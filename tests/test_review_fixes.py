@@ -42,6 +42,7 @@ class FakeSystem(System):
             "passwordauthentication", "kbdinteractiveauthentication", "hostbasedauthentication",
             "gssapiauthentication", "permitemptypasswords")}
         self.sshd_for = None
+        self.accounts: list[tuple[str, int]] | None = [("root", 0)]   # (name, user number); None: can't be read
         self.sshd_live: str | None = "publickey"  # login methods the RUNNING server offers (None: no answer)
         self.addrs6: dict[str, list[str]] = {}    # extra IPv6 addresses per port
         self.addr_fail: set[str] = set()          # ports whose address query fails
@@ -59,6 +60,11 @@ class FakeSystem(System):
 
     def has(self, command):
         return command not in getattr(self, "missing", ())
+
+    def accounts_on_machine(self):
+        if self.accounts is None:
+            raise EngineError("could not read the account list: simulated")
+        return list(self.accounts)
 
     def run(self, cmd, check=True, input=None, mutating=True):
         self.log.append(cmd)

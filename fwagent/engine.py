@@ -107,6 +107,20 @@ class System:
         import shutil
         return shutil.which(command, path=SBIN_PATH + ":" + os.environ.get("PATH", "")) is not None
 
+    def accounts_on_machine(self) -> list[tuple[str, int]]:
+        """Every account in the system's user list, as (name, user number). Read-only."""
+        import pwd
+        try:
+            return [(p.pw_name, p.pw_uid) for p in pwd.getpwall()]
+        except (OSError, KeyError) as e:
+            raise EngineError(f"could not read the account list: {e}")
+
+
+# Accounts the SSH check asks about besides root: people's accounts (Debian's UID_MIN and up,
+# except nobody). A name `sshd -T -C user=...` can't carry safely is "could not check".
+PERSON_UID_MIN, NOBODY_UID = 1000, 65534
+_ACCOUNT_NAME = re.compile(r"[A-Za-z0-9_.][A-Za-z0-9_.-]*\$?")
+
 
 def _policy_hash(policy: Policy) -> str:
     return hashlib.sha256(json.dumps(policy.to_dict(), sort_keys=True).encode()).hexdigest()[:16]
@@ -241,6 +255,7 @@ class Engine:
                     "works first), then run: systemctl reload ssh\n"
                     "    PasswordAuthentication no\n"
                     "    KbdInteractiveAuthentication no\n"
+                    "and remove any Match block that turns passwords back on for an account or group.\n"
                     "Once the firewall is on, you can let people on the LAN side log in with a password "
                     "again by adding these two lines below them and reloading once more:\n"
                     f"    Match LocalAddress {cfg.lan_ip}\n"
@@ -299,7 +314,13 @@ class Engine:
         (default: config.yaml as it is now). It asks the SSH server for the settings it would use
         for connections arriving on the WAN side; with `live`, it also asks the RUNNING server
         which login methods it offers, because settings on disk only count after a reload.
-        Not being able to check is a problem, never a pass."""
+        Not being able to check is a problem, never a pass.
+
+        SSH settings can differ by account (`Match User` / `Match Group`), so it asks about root
+        and every person's account (user number PERSON_UID_MIN or more, except nobody; domain
+        accounts mapped to large numbers included). System
+        accounts below that are not asked about: asking costs one `sshd -T` per account and
+        connection, and this runs on every Firewall and Overview page view."""
         s = settings or self._admin_settings()
         sources = s.get("wan_sources")
         if sources is None:
@@ -311,6 +332,14 @@ class Engine:
         real = self._addresses(wan_if)
         if real is None:
             return f"could not read the addresses of {wan_if}"
+        try:
+            people = [n for n, uid in self.sys.accounts_on_machine() if uid >= PERSON_UID_MIN and uid != NOBODY_UID]
+        except EngineError as e:
+            return f"could not list the accounts on this machine, so the SSH server's settings could not be checked ({e})"
+        users = ["root"] + sorted(set(people) - {"root"})
+        for name in users:
+            if not _ACCOUNT_NAME.fullmatch(name):
+                return f"could not check the SSH server's settings for the account {name!r} (an unusual name)"
         nets = [ipaddress.ip_network(n) for n in sources]
         # Stand-in addresses are always asked about too: the rule is "every address except the
         # LAN address is key-only", and the WAN address can change later.
@@ -320,16 +349,18 @@ class Engine:
             clients += [str(n.network_address) for n in nets if n.version == version and n.prefixlen > 0]
             for port in ports:
                 for client in clients:
-                    spec = f"user=root,host=fwagent-check,addr={client},laddr={laddr},lport={port}"
-                    try:
-                        answer = self.sys.run(["sshd", "-T", "-C", spec], check=True, mutating=False)
-                    except EngineError as e:
-                        return f"could not check the SSH server's settings: {e}"
-                    lines = {" ".join(line.lower().split()) for line in answer.splitlines()}
-                    for key in self._KEY_ONLY:
-                        if f"{key} no" not in lines:
-                            return (f"the SSH server would let someone in without a key ({key} is not 'no') "
-                                    f"on a connection to {laddr} port {port}")
+                    for user in users:
+                        spec = f"user={user},host=fwagent-check,addr={client},laddr={laddr},lport={port}"
+                        try:
+                            answer = self.sys.run(["sshd", "-T", "-C", spec], check=True, mutating=False)
+                        except EngineError as e:
+                            return f"could not check the SSH server's settings: {e}"
+                        lines = {" ".join(line.lower().split()) for line in answer.splitlines()}
+                        for key in self._KEY_ONLY:
+                            if f"{key} no" not in lines:
+                                who = "" if user == "root" else f" for the account {user}"
+                                return (f"the SSH server would let someone in without a key ({key} is not 'no')"
+                                        f"{who} on a connection to {laddr} port {port}")
         if live:
             if not real:
                 # Settings on disk prove nothing until the server has been reloaded, and with no

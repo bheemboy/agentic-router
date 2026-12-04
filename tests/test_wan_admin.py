@@ -376,6 +376,70 @@ def test_status_warns_using_the_settings_in_force(tmp_path):
     assert "admin SSH from WAN" in Path(eng.config.nft_path).read_text()   # a warning never closes the port
 
 
+def passwords_for(eng, account):
+    """The SSH server's settings let `account` (and only it) in with a password, as a
+    `Match User <account>` block would."""
+    yes = dict(eng.sys.sshd, passwordauthentication="yes")
+    eng.sys.sshd_for = lambda spec: yes if spec.startswith(f"user={account},") else eng.sys.sshd
+
+
+def test_a_password_exception_for_one_account_is_refused(tmp_path):
+    # The check used to ask only about root, so `Match User admin` + `PasswordAuthentication yes`
+    # went unnoticed. Every person's account is asked about now.
+    eng, _, _ = wan_gateway(tmp_path)
+    eng.sys.accounts = [("root", 0), ("alice", 1000), ("admin", 1001)]
+    passwords_for(eng, "admin")
+    refused_apply(eng, "account admin")
+    assert "account admin" in eng.status()["wan_admin"]["ssh_problem"]
+
+
+def test_every_persons_account_and_root_are_asked_about(tmp_path):
+    eng, _, _ = wan_gateway(tmp_path)
+    eng.sys.accounts = [("daemon", 1), ("www-data", 33), ("alice", 1000), ("admin", 1001), ("nobody", 65534)]
+    eng.sys.log.clear()
+    apply_ok(eng, [YT])
+    asked = {s.split(",")[0] for s in sshd_specs(eng)}
+    assert asked == {"user=root", "user=alice", "user=admin"}      # root even though it's not listed
+    for spec in [s for s in sshd_specs(eng) if s.startswith("user=root,")]:
+        assert spec.replace("user=root,", "user=admin,") in sshd_specs(eng)   # same connections for each
+
+
+def test_which_user_numbers_are_asked_about(tmp_path):
+    eng, _, _ = wan_gateway(tmp_path)
+    eng.sys.accounts = [("sys999", 999), ("p1000", 1000), ("p65533", 65533), ("nobody", 65534),
+                        ("domain-user", 1500001)]
+    eng.sys.log.clear()
+    apply_ok(eng, [YT])
+    assert {s.split(",")[0] for s in sshd_specs(eng)} == {"user=root", "user=p1000", "user=p65533", "user=domain-user"}
+
+
+def test_ssh_server_failing_for_one_account_is_could_not_check(tmp_path):
+    eng, _, _ = wan_gateway(tmp_path)
+    eng.sys.accounts = [("root", 0), ("admin", 1001)]
+    eng.sys.sshd_for = lambda spec: None if spec.startswith("user=admin,") else eng.sys.sshd
+    refused_apply(eng, "could not check")
+
+
+def test_system_accounts_are_not_asked_about(tmp_path):
+    eng, _, _ = wan_gateway(tmp_path)
+    eng.sys.accounts = [("root", 0), ("www-data", 33), ("nobody", 65534)]
+    passwords_for(eng, "www-data")
+    apply_ok(eng, [YT])
+    assert eng.status()["wan_admin"]["ssh_problem"] is None
+
+
+def test_an_account_name_that_cannot_be_asked_about_is_could_not_check(tmp_path):
+    eng, _, _ = wan_gateway(tmp_path)
+    eng.sys.accounts = [("root", 0), ("bad,name", 1002)]
+    refused_apply(eng, "could not check")
+
+
+def test_unreadable_accounts_are_could_not_check(tmp_path):
+    eng, _, _ = wan_gateway(tmp_path)
+    eng.sys.accounts = None
+    refused_apply(eng, "could not list the accounts")
+
+
 # ---------------------------------------------------------------- counting new SSH logins
 
 def test_new_ssh_logins_are_counted_before_they_are_accepted(tmp_path):
