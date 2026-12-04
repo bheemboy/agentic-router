@@ -1017,7 +1017,8 @@ def serve(engine: Engine) -> None:
                for host, device, wan in listeners(cfg)]
     threading.Thread(target=_recovery_loop, args=(engine,), daemon=True).start()
     where = f"LAN, and the WAN port {cfg.wan_if}" if len(servers) > 1 else "LAN only"
-    print(f"Status page on {engine.page_scheme()}://{cfg.lan_ip}:{cfg.web_port}/ ({where}); {"view-only, except rule sets" if cfg.status_page_can_switch_sets else "view-only"}", flush=True)
+    mode = "view-only, except rule sets" if cfg.status_page_can_switch_sets else "view-only"
+    print(f"Status page on {engine.page_scheme()}://{cfg.lan_ip}:{cfg.web_port}/ ({where}); {mode}", flush=True)
     if tls:
         print(f"Certificate fingerprint (SHA-256): {engine.certificate_fingerprint()}", flush=True)
     for extra in servers[1:]:
