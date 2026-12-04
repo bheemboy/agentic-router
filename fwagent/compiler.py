@@ -208,6 +208,7 @@ def compile_nft(policy: Policy, config: Config) -> str:
         "",
         "  chain output {",
         "    type filter hook output priority filter; policy accept;",
+        *tunnel_lines(config),
         "  }",
     ]
 
@@ -228,6 +229,21 @@ def compile_nft(policy: Policy, config: Config) -> str:
         "",
     ]
     return "\n".join(out)
+
+
+def tunnel_lines(config: Config) -> list[str]:
+    """Protected output rules for the tunnel account's user number: it may reach only LAN devices
+    (and the gateway's own DNS on loopback). Nothing here depends on policy. Empty when off."""
+    uid = config.tunnel_uid
+    if uid is None:
+        return []
+    who = f"meta skuid {uid}"
+    return [
+        f"    {who} ct state established,related accept",
+        f'    {who} oifname "lo" meta l4proto {{ tcp, udp }} th dport 53 accept',
+        f'    {who} oifname "{config.lan_if}" ip daddr {config.lan_network} meta l4proto tcp ct state new accept',
+        f'    {who} counter reject comment "fwagent:tunnel-refused"',
+    ]
 
 
 def _domain_set_map(policy: Policy) -> dict[str, list[str]]:
