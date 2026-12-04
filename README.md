@@ -30,7 +30,7 @@ Keep console access available during the first installation.
   itself after 60 seconds. This holds if the gateway restarts in that window, or the background
   timer dies. The lockout test catches mistakes; it does not check that a change allows too little
   or too much.
-- **The status page is view-only.** It has no buttons and can't change anything.
+- **The status page is view-only, with one optional exception.** It can't change anything unless you turn on rule-set switching (see "Rule sets"). That is off by default.
 - **Admin access from the internet side is off** unless you switch it on, and then it is SSH with
   a key only (see "Admin access from the WAN side").
 - **The approval text is complete.** Every destination, port and device is listed, warnings come
@@ -232,10 +232,31 @@ Then just ask, e.g. "allow NTP to ntp.global.net". The assistant shows you the p
 The addresses of the older pages (port forwarding, DHCP, DNS, blocked, history) still work and
 show the matching new page.
 
-It is view-only: there are no buttons, and it can't change anything. It has one shared login (user
+It is view-only unless you turn on rule-set switching (see "Rule sets"); otherwise it has no buttons and can't change anything. It has one shared login (user
 `admin`, the password you set with `fw-agent hash-password`); give it only to people who may see
 what your network is allowed to reach. It's reachable only from the LAN unless you set
 `wan_status_page: true`, and only by the address you connected to.
+
+### Rule sets
+
+A rule set is a named copy of your allow rules (what devices may reach on the internet). It does not
+include port forwards, DHCP reservations or local DNS names. Save one by asking in chat, for
+example "save the current rules as FR 1.5". You say yes, like any change, but saving or deleting a
+set never changes the rules in force. You can also save a list of rules you describe, and delete a
+set. Sets are files in `/var/lib/fwagent-sets`, and they survive `fw-agent reset`. "No rules (block
+everything)" is built in and always there.
+
+Switching is done on the status page's **Firewall** page, from a dropdown that previews the set.
+It is off unless you set `status_page_can_switch_sets: true` in `config.yaml`.
+
+**Warning:** with it on, anyone who knows the status page password can switch rule sets from any
+address that can reach the page, including the WAN side if the page is open there. There is no one at
+the command line to approve it. Leave it off unless you want that.
+
+A switch takes effect at once. The gateway then checks that its rules are loaded, routing is on and
+the DNS service is running; if not, the previous rules are put back. It refuses if the rules or the
+set changed since the page was opened, or if gateway settings changed since the set was saved (save
+it again). Switches are in the Activity page and can be undone like any change.
 
 ### DHCP reservations and local DNS in chat
 
@@ -287,6 +308,7 @@ Add your own there, or just name domains in a request ("allow example.com on por
 |---|---|
 | `/etc/fwagent/config.yaml` | Your settings (the AI can't change it) |
 | `/var/lib/fwagent/policy.json` | The current allow list |
+| `/var/lib/fwagent-sets/` | Saved rule sets, one file each (kept by `reset`) |
 | `/var/lib/fwagent/history.jsonl` | Every change; backups in `backups/` |
 | `/etc/fwagent/fwagent.nft` | Generated nftables rules (loaded at boot) |
 | `/etc/dnsmasq.d/fwagent.conf` | Generated DNS/DHCP config |
@@ -308,7 +330,7 @@ systemctl unmask nftables; systemctl daemon-reload
 word `reset` first, and there is no way to skip that question.
 
 It switches the firewall off (the same steps as `fw-agent off`), then deletes:
-- all allow rules, DHCP reservations, local DNS names and port forwards;
+- all allow rules (but not saved rule sets), DHCP reservations, local DNS names and port forwards;
 - the history of changes, the backups and any waiting proposals;
 - the DNS lookup log.
 

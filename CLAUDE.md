@@ -14,7 +14,8 @@ There are two ways in, and both end in the same engine:
 - **Chat:** an assistant connects over SSH to `fw-agent mcp` and calls the MCP tools itself.
 
 Besides outbound allow rules, the policy holds DHCP reservations, local DNS names and WAN port
-forwards. The status page (`web.py`, `lan_view.py`) only shows things; it changes nothing.
+forwards. The status page (`web.py`, `lan_view.py`) shows things; the one thing it can change is
+switching the allow rules to a saved rule set, and only when the admin turns that on (rule 44).
 
 ## Layout
 ```
@@ -27,7 +28,8 @@ fwagent/
   nl.py           plain English -> change, via the Anthropic API (CLI path only)
   cli.py          `fw-agent` entry point
   mcp_server.py   MCP stdio server (chat path; the connected assistant translates the request)
-  web.py          view-only status page, six pages (Overview, Firewall, Network, Activity, Settings, Raw rules); LAN, optionally WAN (stdlib http.server, basic auth)
+  rulesets.py     saved rule sets: files in `sets_dir`, which one is in force, config fingerprint
+  web.py          status page (view-only except the rule-set switch, rule 44), six pages (Overview, Firewall, Network, Activity, Settings, Raw rules); LAN, optionally WAN (stdlib http.server, basic auth)
   lan_view.py     read-only DHCP lease and DNS diagnostics: the Network page and DNS lookups tab, and chat
 deploy/           systemd units (boot, web, hourly refresh), CLI wrapper, logrotate
 install.sh        Debian/Ubuntu installer
@@ -41,6 +43,8 @@ tests/            pytest suite (no root needed; uses System(dry_run=True))
   test_rdp.py                 older RDP forwards still load and show as TCP forwards
   test_status_layout.py       the six-page layout, old addresses, Settings
   test_reset.py               fw-agent reset: what it deletes, refusals, a reset cut short
+  test_rule_sets.py           set store, save/delete proposals, switch and keep checks, CLI and chat tools
+  test_rule_sets_page.py      the Firewall page dropdown and its one POST: token, origin, wording, escaping
 config.example.yaml  starting point for /etc/fwagent/config.yaml
 ```
 `engine.py` is by far the largest module (about 1,800 lines) and holds nearly all the safety logic.
@@ -49,10 +53,11 @@ config.example.yaml  starting point for /etc/fwagent/config.yaml
 `fw-agent` subcommands (`cli.py`): `do` (plain-English change; also the default when given a
 sentence), `status`, `rules`, `history`, `proposals`, `approve`, `discard`, `undo`, `repair`,
 `confirm`, `init`, `off`, `reset`, `show-config`, `hash-password`, `web`, `mcp`; and for the system only:
-`boot`, `refresh`, `_watchdog`.
+`boot`, `refresh`, `_watchdog`. `approve` also carries out a rule-set save or delete (never a switch).
 
 MCP tools (`mcp_server.py`): `get_status`, `get_lan_inventory`, `check_lan_hostname`,
-`list_services`, `propose_change`, `propose_undo`, `check_proposal`, `get_history`, and
+`list_services`, `list_rule_sets`, `propose_change`, `propose_save_rule_set`,
+`propose_save_live_rules_as_set`, `propose_delete_rule_set`, `propose_undo`, `check_proposal`, `get_history`, and
 `apply_change` only when `chat_can_apply` is true. There is no confirm tool (rule 4a).
 
 State markers in `state_dir`, named throughout the rules below: `init-pending`, `init-confirmed`,
@@ -129,12 +134,13 @@ working remotely over the WAN port.
    come from config.yaml, never from policy (see rule 35).
 4. **Every applied change goes through propose -> human approval -> apply -> confirm**, with rollback.
    Approval is a person's yes: typed at the command line, or given to the agent in chat when
-   `chat_can_apply` is true.
+   `chat_can_apply` is true. The one exception is a rule-set switch from the status page (rule 44):
+   the Apply press of someone who knows the page password is the approval.
    Only one change may be open (`applying`/`pending_confirm`) at a time. Proposals are bound to a
    policy hash (stale ones are refused) and expire after 24 h.
 4a. **Chat (MCP) can only propose** unless the admin sets `chat_can_apply: true` in config.yaml.
    Otherwise approval is `fw-agent approve` typed by a person; there is no approval on the status
-   page. The MCP server never has a confirm tool: it runs inside the connection that applied the
+   page, except for rule-set switches (rule 44). The MCP server never has a confirm tool: it runs inside the connection that applied the
    change (see rule 38). Don't add one.
 4b. **All state changes hold `Engine._lock()`** (flock on `state_dir/.lock`): apply, confirm,
    rollback, watchdog, recovery, init. Public methods take the lock; `*_locked` helpers assume it is held.
@@ -164,8 +170,9 @@ working remotely over the WAN port.
    removed (`describe_rule(full=True)`, `_rule_changes`). Short forms are for the overview only.
 4n. **Config permissions are strict types** (`config._bool`): a quoted "false" is an error, not true.
 5. **Validation runs on the whole resulting policy**, not just the new op.
-6. Anything rendered in `web.py` is HTML-escaped. The status page answers GET only (every other
-   method gets 405) and has no forms: nothing on it changes state, and viewing it changes nothing.
+6. Anything rendered in `web.py` is HTML-escaped. The status page answers GET only, except one POST
+   (`/firewall/rule-set`, rule 44) that works only while `status_page_can_switch_sets` is true; every
+   other method and address gets 405. Nothing else on it changes state, and viewing it changes nothing.
    Page requests read through their own `Engine` object, separate from the recovery loop's.
 7. Generated files are written to a temp path, checked (`nft -c`, `dnsmasq --test`), then moved.
 8. Keep `compiler.py` deterministic and side-effect-free; system calls belong in `engine.System`.
@@ -183,6 +190,8 @@ working remotely over the WAN port.
    test** (rule 38; owner's decision of 29 Nov 2026 for changes applied by agents). Viewing a page
    confirms nothing; no default-yes prompts. `init` needs the word "yes", and refuses a session
    that comes in through the WAN port unless `admin.wan_sources` covers it (`cli.admin_path_problem`).
+   A rule-set switch from the status page is kept by the gateway's own keep checks (rule 44)
+   instead, because it cannot change admin access.
 13. **`init` and `apply` check that the configured ports exist** (`Engine._preflight`); `init` also
    needs the LAN address on the LAN port. Re-init on an active gateway is confirmed/undone like a first one.
 14. **Config is re-read under the lock before every live change** (`Engine._reload_config`), so the
@@ -321,6 +330,32 @@ working remotely over the WAN port.
    boot, and seen to be so before its settings file is deleted: without that file it would start
    with defaults that answer on every network port. The `proposals` and `backups` folders are
    emptied, never removed, because running programs write into them.
+
+### Added for saved rule sets
+44. **Rule sets: saving is approved by the owner, switching by whoever holds the page password, and
+   only when the admin turned it on** (spec `docs/superpowers/specs/2026-12-03-rule-sets-design.md`).
+   - A set holds outbound allow rules only, never port forwards, reservations or DNS names. Built in:
+     `no-rules` ("No rules (block everything)"), which can't be saved over or deleted.
+   - Sets are files in `paths.sets_dir` (default `/var/lib/fwagent-sets`), outside the records folder,
+     so `fw-agent reset` keeps them. A bad or hand-edited file is left out and reported by `status()`.
+   - Saving and deleting are proposals of their own kind (`save_set`, `delete_set`). A person approves
+     them with `fw-agent approve` or, if `chat_can_apply`, in chat (`Engine.approve_set_change`, origin
+     `human` or `chat` only). They never go live and never go through `Engine.apply()`. They go stale
+     if the set file, or for "save the live rules" the live rules, changed since. They can't be undone.
+   - Which set is in force is decided by comparing the live rules with each set, never by remembering.
+   - A switch is a `replace_all` proposal of kind `switch`, made and applied only by
+     `Engine.switch_to_set` through `apply(origin="page")`. Under the lock: the setting is checked
+     at use (`status_page_can_switch_sets`, strict bool, default false), routing and rules must be
+     loaded, a stale page is refused (live rules, set file), and the set's `config_fingerprint` must
+     match what the current config compiles from its rules ("Gateway settings have changed since
+     this set was saved; save it again."), so an approval covers what is enforced (rule 28).
+   - No rollback timer: the switch is kept only if the keep checks pass (rules loaded, routing on,
+     dnsmasq active); otherwise the existing restore path puts the old rules back (`failed`, or
+     `needs_repair` if that fails too). The proposal is always discarded afterwards.
+   - The one POST needs the password, one `Host` header naming the arrival address, an `Origin` (or
+     `Referer`) naming this page, and a token (HMAC over base hash, set hash, set id and expiry, valid
+     600 s), with exactly the expected fields. History records `via` `status page` and
+     `approved_by` `status page from <address>`.
 
 ## Conventions
 - Python 3.11+, standard library first. Runtime deps are only PyYAML (+ optional `anthropic`, `mcp`).
