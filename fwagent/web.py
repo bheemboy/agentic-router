@@ -81,7 +81,12 @@ pre{margin:0;padding:12px;border-radius:8px;background:#111827;color:#E5E7EB;fon
 [hidden]{display:none!important}
 .rs-head{flex-wrap:wrap;gap:12px}.rs-controls{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .rs-controls select{min-width:220px}
-button,select{font:inherit;padding:4px 10px;border:1px solid #D1D5DB;border-radius:8px;background:#fff;color:#111827}
+button,select{font:inherit;padding:4px 10px;border:1px solid #D1D5DB;border-radius:8px;background:#fff;color:#111827;cursor:pointer}
+button:hover,select:hover{background:#F3F4F6;border-color:#9CA3AF}button:active{background:#E5E7EB}
+button:focus-visible,select:focus-visible{outline:2px solid #0F766E;outline-offset:1px}
+button:disabled{cursor:wait;opacity:.6}
+.rs-ask button[type=submit]{background:#0F766E;border-color:#0F766E;color:#fff}
+.rs-ask button[type=submit]:hover{background:#115E59}
 .rs-line{font-size:12px;color:#4B5563;margin:0 0 4px}.pv td{font-weight:600}
 .rs-ask{margin:8px 0}.rs-ask .note{margin:0}.rs-buttons{margin-top:8px;display:flex;gap:8px}
 .done{margin:8px 0;padding:10px 14px;border-radius:10px;color:#0F5F58;background:#E6F4F1}
@@ -377,7 +382,7 @@ document.getElementById('rs-live').hidden=pv;
 each('.rs-set',function(x){x.hidden=!pv||x.getAttribute('data-set')!==v;});
 var now=document.getElementById('rs-now'),stays=document.getElementById('rs-stays');
 var can=false;each('.rs-ask',function(x){if(x.getAttribute('data-set')===v)can=true;});
-if(now)now.hidden=pv;if(stays)stays.hidden=!pv;go.hidden=!pv||!can;hideAsks();}
+var res=document.getElementById('rs-result');if(res)res.hidden=pv;if(now)now.hidden=pv;if(stays)stays.hidden=!pv;go.hidden=!pv||!can;hideAsks();}
 sel.addEventListener('change',show);
 go.addEventListener('click',function(){hideAsks();each('.rs-ask',function(x){if(x.getAttribute('data-set')===sel.value)x.hidden=false;});});
 each('.rs-cancel',function(b){b.addEventListener('click',hideAsks);});
@@ -393,7 +398,7 @@ def _switch_card(live_table: str, switch: dict, protecting: bool, init_pending: 
         blocked = "The firewall is not protecting right now."
     notes = ""
     if switch.get("result"):
-        notes += f'<div class="done">{escape(str(switch["result"]))}</div>'
+        notes += f'<div class="done" id="rs-result">{escape(str(switch["result"]))}</div>'
     if switch.get("error"):
         notes += f'<div class="banner" {RED}>{escape(str(switch["error"]))}</div>'
     head = '<div class="head rs-head"><h2>Allowed out to the internet</h2>'
