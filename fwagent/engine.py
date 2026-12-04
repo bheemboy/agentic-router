@@ -115,6 +115,31 @@ class System:
         except (OSError, KeyError) as e:
             raise EngineError(f"could not read the account list: {e}")
 
+    def account_info(self, name: str) -> tuple[int, list[str]] | None:
+        """An account's user number and the names of its groups (primary and others), or None
+        when there is no such account. Read-only."""
+        import grp
+        import pwd
+        try:
+            p = pwd.getpwnam(name)
+        except KeyError:
+            return None
+        except OSError as e:
+            raise EngineError(f"could not look up the account {name}: {e}")
+        try:
+            gids = os.getgrouplist(name, p.pw_gid)
+        except OSError as e:
+            raise EngineError(f"could not list the groups of the account {name}: {e}")
+        groups = []
+        for gid in gids:
+            try:
+                groups.append(grp.getgrgid(gid).gr_name)
+            except KeyError:
+                groups.append(str(gid))  # a group with no name: its number stands in
+            except OSError as e:
+                raise EngineError(f"could not list the groups of the account {name}: {e}")
+        return p.pw_uid, sorted(set(groups))
+
 
 # Accounts the SSH check asks about besides root: people's accounts (Debian's UID_MIN and up,
 # except nobody). A name `sshd -T -C user=...` can't carry safely is "could not check".
@@ -166,6 +191,7 @@ class Engine:
         self.store = store or Store(config.state_dir)
         self.sys = system or System()
         self.notes: list[str] = []  # things worth telling the user (e.g. checks skipped in a dry run)
+        self.config = self._with_tunnel_uid(config)
         # True for the rollback timer: it is bound to the store that recorded the change,
         # whatever config.yaml says about state_dir by the time it fires.
         self._state_dir_override = False
@@ -201,7 +227,26 @@ class Engine:
                 "service was running. Nothing was changed. Restart the Agentic Router services "
                 "(systemctl restart fwagent-web) and reconnect chat before making changes.")
         new.state_dir = self.store.dir
+        new = self._with_tunnel_uid(new)
         self.config = new
+
+    def _with_tunnel_uid(self, cfg: Config) -> Config:
+        """`cfg` with the user number of the account for SSH tunnels filled in, looked up on this
+        machine now (never read from config.yaml). None when tunnels are off, or when there is no
+        such account or its number is one the rules must never name (below PERSON_UID_MIN, or
+        nobody's): a rule for number 0 would cut off root's own connections. `_preflight` then
+        refuses, saying why."""
+        name = cfg.tunnel_account
+        if name is None:
+            return cfg if cfg.tunnel_uid is None else replace(cfg, tunnel_uid=None)
+        try:
+            info = self.sys.account_info(name)
+        except EngineError:
+            info = None
+        uid = info[0] if info is not None and info[0] >= PERSON_UID_MIN and info[0] != NOBODY_UID else None
+        if info is None and self.sys.dry_run:
+            self.notes.append(f"The account {name} for SSH tunnels is not on this machine, so its rules are not shown.")
+        return replace(cfg, tunnel_uid=uid)
 
     def _require_chat_permission(self) -> None:
         """Chat may apply or confirm only while config.yaml says so right now. Called under the
@@ -259,6 +304,29 @@ class Engine:
                     "again by adding these two lines below them and reloading once more:\n"
                     f"    Match LocalAddress {cfg.lan_ip}\n"
                     "        PasswordAuthentication yes")
+        if cfg.tunnel_account is not None:
+            settings = self._admin_settings()
+            why = self._tunnel_account_problem(settings)
+            if why:
+                raise EngineError(
+                    f"admin.tunnel_account names an account the firewall can't safely use for SSH tunnels: {why}. "
+                    "Fix that, or remove admin.tunnel_account from config.yaml and run fw-agent init. "
+                    "Nothing was changed.")
+            why = self._tunnel_ssh_problem(settings)
+            if why:
+                name = cfg.tunnel_account
+                raise EngineError(
+                    f"admin.tunnel_account lets the account {name} open SSH tunnels to the LAN, which is only safe "
+                    f"when the SSH server lets it do nothing else. But {why}. Nothing was changed.\n"
+                    "Put these lines at the end of /etc/ssh/sshd_config.d/50-fwagent.conf, then run: "
+                    "systemctl reload ssh\n"
+                    f"    Match User {name}\n"
+                    "        AllowTcpForwarding local\n"
+                    "        AllowStreamLocalForwarding no\n"
+                    "        PermitTTY no\n"
+                    "        X11Forwarding no\n"
+                    "        AllowAgentForwarding no\n"
+                    "        ForceCommand /usr/sbin/nologin")
 
     def _web_port_problem(self) -> str | None:
         """Why the status-page port must not be opened on the WAN port: something other than the
@@ -384,6 +452,72 @@ class Engine:
                                 "(run: systemctl reload ssh)")
         return None
 
+    def _tunnel_account_problem(self, settings: dict) -> str | None:
+        """Why the account for SSH tunnels in `settings` (config.yaml now, or the record in force)
+        can't be the one the firewall limits, or None. Read-only. When `settings` carries a user
+        number, the account must still have it: one deleted or recreated since leaves the rules
+        limiting a number that is no longer its own. Not being able to look is a problem too."""
+        name = settings.get("tunnel_account")
+        if name is None:
+            return None
+        try:
+            info = self.sys.account_info(name)
+        except EngineError as e:
+            return f"the account {name} for SSH tunnels could not be looked up ({e})"
+        recorded = settings.get("tunnel_uid")
+        if recorded is not None and (info is None or info[0] != recorded):
+            return self._TUNNEL_ACCOUNT_CHANGED.format(name=name)
+        if info is None:
+            return f"there is no account named {name} on this machine"
+        uid, groups = info
+        if uid < PERSON_UID_MIN or uid == NOBODY_UID:
+            return (f"the account {name} has user number {uid}, and an account for SSH tunnels needs a number "
+                    f"of {PERSON_UID_MIN} or more (and not {NOBODY_UID}, which belongs to nobody)")
+        if "sudo" in groups:
+            return f"the account {name} is in the sudo group, so it could change the firewall itself"
+        return None
+
+    # What `sshd -T` must report for the account for SSH tunnels: local TCP forwarding, nothing else.
+    # A shell or a Unix-socket forward reaches the gateway without passing the firewall at all.
+    _TUNNEL_ONLY = (("allowstreamlocalforwarding", "no"), ("allowtcpforwarding", "local"),
+                    ("permittty", "no"), ("x11forwarding", "no"), ("allowagentforwarding", "no"))
+
+    def _tunnel_ssh_problem(self, settings: dict) -> str | None:
+        """Why the SSH server would let the account for SSH tunnels do more than open TCP tunnels,
+        or None if it would not (or tunnels are off). Read-only: asks `sshd -T` for that account
+        on connections to every WAN address, the two stand-ins and the LAN address, on every admin
+        port. Not being able to check is a problem, never a pass."""
+        name = settings.get("tunnel_account")
+        if name is None:
+            return None
+        if not self.sys.has("sshd"):
+            return f"the program sshd is missing, so the SSH server's settings for the account {name} could not be checked"
+        if not ACCOUNT_NAME.fullmatch(name):
+            return f"could not check the SSH server's settings for the account {name!r} (an unusual name)"
+        real = self._addresses(settings["wan_if"])
+        if real is None:
+            return f"could not read the addresses of {settings['wan_if']}"
+        lan_ip = str(ipaddress.ip_interface(settings["lan_address"]).ip)
+        for laddr in real + ["192.0.2.2", "2001:db8::2", lan_ip]:
+            client = "192.0.2.1" if ipaddress.ip_address(laddr).version == 4 else "2001:db8::1"
+            for port in settings.get("admin_tcp_ports") or []:
+                spec = f"user={name},host=fwagent-check,addr={client},laddr={laddr},lport={port}"
+                try:
+                    answer = self.sys.run(["sshd", "-T", "-C", spec], check=True, mutating=False)
+                except EngineError as e:
+                    return f"could not check the SSH server's settings for the account {name}: {e}"
+                said = {}
+                for line in answer.splitlines():
+                    key, _, value = line.strip().partition(" ")
+                    said.setdefault(key.lower(), value.strip())
+                where = f"for the account {name} on a connection to {laddr} port {port}"
+                for key, want in self._TUNNEL_ONLY:
+                    if said.get(key, "").lower() != want:
+                        return f"{key} is {said.get(key, 'not reported')!r}, not {want!r}, {where}"
+                if said.get("forcecommand", "none").lower() == "none":
+                    return f"forcecommand is not set {where}, so it could open a shell"
+        return None
+
     def _forwarding(self, on: bool) -> None:
         """Switch routing on or off. Raises if the kernel did not accept it: callers switching
         routing off must do so (and see it succeed) BEFORE they remove the rules."""
@@ -495,7 +629,15 @@ class Engine:
         c = config or self.config
         return {"wan_if": c.wan_if, "lan_if": c.lan_if, "lan_address": c.lan_address,
                 "admin_tcp_ports": sorted(set(c.admin_tcp_ports)), "web_port": c.web_port,
-                "wan_sources": c.wan_sources, "wan_status_page": c.wan_status_page}
+                "wan_sources": c.wan_sources, "wan_status_page": c.wan_status_page,
+                "tunnel_account": c.tunnel_account, "tunnel_uid": c.tunnel_uid}
+
+    @staticmethod
+    def _admin_differs(now: dict, was: dict) -> list[str]:
+        """The admin settings that differ between two records. A key a record lacks reads as
+        None, so a record written before a setting existed matches a config that leaves it off."""
+        keys = list(now) + [k for k in was if k not in now]
+        return [k for k in keys if now.get(k) != was.get(k)]
 
     def _confirmed_admin(self) -> dict | None:
         """The admin settings the running firewall was switched on with: recorded inside
@@ -510,6 +652,10 @@ class Engine:
         admin = marker.get("admin") if isinstance(marker, dict) else None
         return admin if isinstance(admin, dict) else None
 
+    _TUNNEL_ACCOUNT_CHANGED = (
+        "the account {name} for SSH tunnels was deleted or recreated since fw-agent init, so the firewall no "
+        "longer limits it. Recreate it, or remove admin.tunnel_account from config.yaml, then run fw-agent init.")
+
     def _refuse_if_admin_changed(self) -> None:
         """An ordinary change must never switch admin access on, off or elsewhere: its approval
         text only describes rules. Admin settings change with `fw-agent init`, which is tested
@@ -520,15 +666,25 @@ class Engine:
         if was is None:
             # Switched on before these settings were recorded: only WAN access is refused,
             # because that is new and can only have come from an edit made since.
+            if now["tunnel_account"] is not None:
+                raise EngineError("config.yaml switches on SSH tunnels (admin.tunnel_account), which are not in "
+                                  "force yet. Run fw-agent init to switch to the new settings; nothing was changed.")
             if now["wan_sources"] is None and not now["wan_status_page"]:
                 return
             raise EngineError("config.yaml switches on admin access from the WAN port, which is not in force "
                               "yet. Run fw-agent init to switch to the new settings; nothing was changed.")
+        differs = self._admin_differs(now, was)
+        name = now["tunnel_account"]
+        if name is not None and name == was.get("tunnel_account") and "tunnel_uid" in differs:
+            # Same account name, another number (or none): the rules in force limit a number
+            # that is no longer this account's.
+            raise EngineError(self._TUNNEL_ACCOUNT_CHANGED.format(name=name) + " Nothing was changed.")
         names = {"wan_if": "network.wan_interface", "lan_if": "network.lan_interface",
                  "lan_address": "network.lan_address", "admin_tcp_ports": "admin.tcp_ports",
                  "web_port": "admin.web_port", "wan_sources": "admin.wan_sources",
-                 "wan_status_page": "admin.wan_status_page"}
-        changed = [names[k] for k in names if now.get(k) != was.get(k)]
+                 "wan_status_page": "admin.wan_status_page", "tunnel_account": "admin.tunnel_account",
+                 "tunnel_uid": "admin.tunnel_account"}
+        changed = list(dict.fromkeys(names.get(k, k) for k in differs))
         if changed:
             raise EngineError(f"config.yaml has new admin settings ({', '.join(changed)}) that are not in force "
                               "yet. Run fw-agent init to switch to the new settings; nothing was changed.")
@@ -612,17 +768,21 @@ class Engine:
     def _wan_admin_status(self) -> dict:
         """What is enforced for admin access from the WAN port (not what config.yaml says now)."""
         was = self._confirmed_admin()
-        out = {"ssh_sources": None, "status_page": False, "config_differs": False, "ssh_problem": None}
+        out = {"ssh_sources": None, "status_page": False, "config_differs": False, "ssh_problem": None,
+               "tunnel_account": None, "tunnel_problem": None}
         if was is None:
             return out
         if was.get("wan_sources") is not None:
             out["ssh_sources"] = replace(self.config, wan_sources=list(was["wan_sources"])).wan_sources_plain
         out["status_page"] = bool(was.get("wan_status_page"))
-        out["config_differs"] = was != self._admin_settings()
+        out["config_differs"] = bool(self._admin_differs(self._admin_settings(), was))
+        out["tunnel_account"] = was.get("tunnel_account")
+        out["tunnel_problem"] = self._tunnel_account_problem(was)
         if not self.sys.dry_run:
             # Checked against what is in force, and only by reading settings: looking at the
             # status never knocks on the running SSH server and never closes the port.
             out["ssh_problem"] = self._wan_ssh_password_problem(was)
+            out["tunnel_problem"] = out["tunnel_problem"] or self._tunnel_ssh_problem(was)
         return out
 
     def page_state(self) -> str:
@@ -638,6 +798,9 @@ class Engine:
             if not self.is_activated():
                 return "off"
             if self._table_state() is not True or self.needs_repair():
+                return "attention"
+            was = self._confirmed_admin()
+            if was is not None and self._tunnel_account_problem(was):  # the account only: no sshd here
                 return "attention"
             return "protecting"
         except Exception:
@@ -658,6 +821,7 @@ class Engine:
             "wan_sources_plain": "" if sources is None
             else replace(c, wan_sources=list(sources)).wan_sources_plain,
             "wan_status_page": bool(chosen.get("wan_status_page")),
+            "tunnel_account": chosen.get("tunnel_account"),
         }
         activated = self.is_activated()
         why_not = None if record is not None else ("no_record" if activated else "off")
@@ -674,7 +838,10 @@ class Engine:
                 if record is not None:
                     names = ("wan_if", "lan_if", "lan_address", "admin_tcp_ports", "web_port",
                              "wan_sources", "wan_status_page")
-                    built_cfg = replace(c, **{k: record[k] for k in names if k in record})
+                    built_cfg = replace(c, **{k: record[k] for k in names if k in record},
+                                        # a record from before tunnels existed: they were off
+                                        tunnel_account=record.get("tunnel_account"),
+                                        tunnel_uid=record.get("tunnel_uid"))
                 built = (nft_file.read_text() == compile_nft(pol, built_cfg)
                          and dns_file.read_text() == compile_dnsmasq(pol, built_cfg))
             except Exception:
@@ -683,7 +850,7 @@ class Engine:
             "admin": admin,
             "admin_in_force": record is not None,
             "admin_why_not": why_not,
-            "admin_differs": record is not None and record != now,
+            "admin_differs": record is not None and bool(self._admin_differs(now, record)),
             "dhcp_range": c.dhcp_range,
             "upstream_dns": list(c.upstream_dns),
             "devices": [{"name": d.name, "mac": d.mac, "ip": d.ip}

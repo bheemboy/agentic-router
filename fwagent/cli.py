@@ -607,6 +607,7 @@ def main(argv: list[str] | None = None) -> int:
             from .compiler import compile_dnsmasq, compile_nft
             print(compile_nft(engine.policy(), engine.config))
             print(compile_dnsmasq(engine.policy(), engine.config))
+            print_notes(engine)  # e.g. the account for SSH tunnels is not on this machine
             return 0
         if args.cmd == "web":
             if engine.sys.dry_run:

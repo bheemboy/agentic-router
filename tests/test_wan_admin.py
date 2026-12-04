@@ -141,7 +141,8 @@ def test_init_records_the_admin_settings(tmp_path):
     eng, _, _ = wan_gateway(tmp_path)
     assert record(eng) == {"wan_if": "eth0", "lan_if": "eth1", "lan_address": "192.168.10.1/24",
                            "admin_tcp_ports": [22], "web_port": 8080,
-                           "wan_sources": ["0.0.0.0/0", "::/0"], "wan_status_page": False}
+                           "wan_sources": ["0.0.0.0/0", "::/0"], "wan_status_page": False,
+                           "tunnel_account": None, "tunnel_uid": None}
     wa = eng.status()["wan_admin"]
     assert (wa["ssh_sources"], wa["status_page"], wa["config_differs"]) == ("any address", False, False)
 
@@ -149,7 +150,8 @@ def test_init_records_the_admin_settings(tmp_path):
 def test_status_reports_no_wan_access_by_default(tmp_path):
     eng, _, _ = _confirmed_engine(tmp_path)
     assert eng.status()["wan_admin"] == {"ssh_sources": None, "status_page": False,
-                                         "config_differs": False, "ssh_problem": None}
+                                         "config_differs": False, "ssh_problem": None,
+                                         "tunnel_account": None, "tunnel_problem": None}
 
 
 def test_an_ordinary_change_cannot_switch_wan_access_on(tmp_path):

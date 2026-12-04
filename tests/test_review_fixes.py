@@ -41,8 +41,13 @@ class FakeSystem(System):
         self.sshd: dict[str, str] | None = {k: "no" for k in (
             "passwordauthentication", "kbdinteractiveauthentication", "hostbasedauthentication",
             "gssapiauthentication", "permitemptypasswords")}
+        # ...and what it says for the account for SSH tunnels: tunnels to the LAN and nothing else.
+        self.sshd.update({"allowstreamlocalforwarding": "no", "allowtcpforwarding": "local", "permittty": "no",
+                          "x11forwarding": "no", "allowagentforwarding": "no",
+                          "forcecommand": "/usr/sbin/nologin"})
         self.sshd_for = None
         self.accounts: list[tuple[str, int]] | None = [("root", 0)]   # (name, user number); None: can't be read
+        self.groups: dict[str, list[str]] = {}    # each account's group names (primary and others)
         self.sshd_live: str | None = "publickey"  # login methods the RUNNING server offers (None: no answer)
         self.addrs6: dict[str, list[str]] = {}    # extra IPv6 addresses per port
         self.addr_fail: set[str] = set()          # ports whose address query fails
@@ -65,6 +70,14 @@ class FakeSystem(System):
         if self.accounts is None:
             raise EngineError("could not read the account list: simulated")
         return list(self.accounts)
+
+    def account_info(self, name):
+        if self.accounts is None:
+            raise EngineError("could not read the account list: simulated")
+        for n, uid in self.accounts:
+            if n == name:
+                return uid, list(self.groups.get(name, []))
+        return None
 
     def run(self, cmd, check=True, input=None, mutating=True):
         self.log.append(cmd)
