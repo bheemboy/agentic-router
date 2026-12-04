@@ -442,3 +442,310 @@ def test_readers_cope_with_a_waiting_set_proposal(eng, monkeypatch, capsys):
     out = str(asyncio.run(s.call_tool("check_proposal", {"proposal_id": p["id"]})))
     assert "applied" in out and "saved" in out
     asyncio.run(s.call_tool("get_status", {}))   # does not fail
+
+
+# ================================================================ Task 3: switching to a set
+CLIENT = "10.0.0.5"
+
+
+@pytest.fixture
+def sw(eng):
+    """A protecting gateway whose status page may switch sets."""
+    eng.config.status_page_can_switch_sets = True
+    eng.config.dhcp_range = ("192.168.10.100", "192.168.10.200")
+    loaded(eng)
+    return eng
+
+
+def loaded(eng):
+    """Rules files in place and loaded, as on a switched-on gateway."""
+    from fwagent.compiler import compile_dnsmasq, compile_nft
+    Path(eng.config.nft_path).write_text(compile_nft(Policy(), eng.config))
+    Path(eng.config.dnsmasq_path).parent.mkdir(parents=True, exist_ok=True)
+    Path(eng.config.dnsmasq_path).write_text(compile_dnsmasq(Policy(), eng.config))
+    eng.sys.table = True
+
+
+def saved(eng, set_id, name, rules):
+    eng.approve_set_change(eng.propose_set_save(set_id, name, rules)["id"], "owner")
+    return rulesets.file_hash(eng.config.sets_dir, set_id)
+
+
+def switch(eng, set_id, set_hash=None, shown=None):
+    if set_hash is None:
+        set_hash = "builtin" if set_id == "no-rules" else rulesets.file_hash(eng.config.sets_dir, set_id)
+    return eng.switch_to_set(set_id, shown if shown is not None else eng.policy_hash(), set_hash, CLIENT)
+
+
+def with_lan_records(eng, rules):
+    pol = apply_ops(Policy(), [
+        {"op": "replace_all", "rules": rules},
+        {"op": "set_reservation", "mac": "02:00:00:00:00:01", "hostname": "test-client", "ip": "192.168.10.3"},
+        {"op": "set_dns", "hostname": "printer", "ip": "192.168.10.4"},
+        {"op": "set_port_forward", "protocol": "tcp", "wan_port": 8443, "ip": "192.168.10.3", "destination_port": 443},
+    ], source="x")
+    eng.store.save_policy(pol)
+    return pol
+
+
+def rule_ids(eng):
+    return sorted(r.id for r in eng.policy().rules)
+
+
+def test_switch_replaces_only_the_allow_rules_and_is_kept(sw):
+    old = with_lan_records(sw, [CID, IOT])
+    saved(sw, "fr-1-4", "FR 1.4 Hub Rules", [CID, WIN, PS, TIME])
+    entry = switch(sw, "fr-1-4")
+    assert rule_ids(sw) == sorted(["cid-services", "windows-update", "powershell", "time-sync"])
+    now = sw.policy()
+    assert now.reservations == old.reservations and now.dns_records == old.dns_records
+    assert now.port_forwards == old.port_forwards
+    last = sw.store.history()[-1]
+    for e in (entry, last):
+        assert e["status"] == "confirmed" and e["via"] == "status page"
+        assert e["approved_by"] == "status page from 10.0.0.5" and e["summary"] == "Switched to FR 1.4 Hub Rules"
+        assert e["applied_origin"] == "page" and e.get("confirm_by") is None
+    assert sw.pending_change() is None
+    assert sw.confirm(entry["id"], lockout_test=True) == "already kept"   # fw-agent confirm never sees it
+    assert sw.recover_expired() == []                                     # nor does the watchdog
+    assert rule_ids(sw) == sorted(["cid-services", "windows-update", "powershell", "time-sync"])
+    assert ["systemctl", "is-active", "dnsmasq"] in sw.sys.log                # the keep checks ran
+    assert sw.status()["rule_sets"]["in_force"] == "fr-1-4"
+    prop = sw.store.load_proposal(entry["id"])
+    assert prop["kind"] == "switch" and prop["state"] == "applied" and prop["set_id"] == "fr-1-4"
+
+
+def test_switch_needs_the_setting_at_use(tmp_path):
+    from test_review_fixes import LiveFakeSystem
+    cfg_file = tmp_path / "config.yaml"
+    body = {**raw(tmp_path), "status_page_can_switch_sets": True}
+    cfg_file.write_text(yaml.safe_dump(body))
+    cfg = parse_config(body)
+    eng = Engine(cfg, Store(cfg.state_dir), LiveFakeSystem(), config_path=cfg_file)
+    (eng.store.dir / "init-confirmed").write_text("x")
+    loaded(eng)
+    saved(eng, "a", "A", [CID])
+    shown, set_hash = eng.policy_hash(), rulesets.file_hash(cfg.sets_dir, "a")
+    cfg_file.write_text(yaml.safe_dump({**body, "status_page_can_switch_sets": False}))   # page was open
+    with pytest.raises(EngineError, match="status_page_can_switch_sets"):
+        eng.switch_to_set("a", shown, set_hash, CLIENT)
+    assert "status_page_can_switch_sets" in eng.switch_blocked()
+    assert eng.policy().rules == [] and [e["kind"] for e in eng.store.history()] == ["save_set"]
+    # also refused when the setting goes off between the proposal and apply
+    cfg_file.write_text(yaml.safe_dump(body))
+    real = eng.apply
+
+    def flip_then_apply(*a, **k):
+        cfg_file.write_text(yaml.safe_dump({**body, "status_page_can_switch_sets": False}))
+        return real(*a, **k)
+    eng.apply = flip_then_apply
+    with pytest.raises(EngineError, match="status_page_can_switch_sets"):
+        eng.switch_to_set("a", shown, set_hash, CLIENT)
+    assert eng.policy().rules == [] and len(eng.store.history()) == 1
+    assert all(p["state"] == "discarded" for p in eng.store.list_proposals() if p.get("kind") == "switch")
+
+
+def test_switch_refuses_when_the_rules_changed_since_the_page_was_shown(sw):
+    saved(sw, "a", "A", [CID])
+    shown = sw.policy_hash()
+    apply_ok(sw, [add(IOT)])                     # someone else changed the rules meanwhile
+    with pytest.raises(EngineError, match="The rules changed since you opened this page"):
+        switch(sw, "a", shown=shown)
+    assert rule_ids(sw) == ["aws-iot"] and sw.store.history()[-1]["summary"] != "Switched to A"
+    assert sw.open_proposals() == []
+    assert all(p["state"] != "waiting" for p in sw.store.list_proposals() if p.get("kind") == "switch")
+
+
+def test_switch_refuses_when_the_set_file_changed_since_the_page_was_shown(sw):
+    old_hash = saved(sw, "a", "A", [CID])
+    saved(sw, "a", "A", [IOT])
+    with pytest.raises(EngineError, match="This set was changed since you opened this page"):
+        switch(sw, "a", set_hash=old_hash)
+    assert sw.policy().rules == []
+    with pytest.raises(EngineError, match="This set was changed"):
+        switch(sw, "no-rules", set_hash="something else")
+
+
+def test_switch_refuses_when_config_additions_changed(sw):
+    saved(sw, "a", "A", [CID])
+    sw.config.allow_quic = True                  # config edited after the set was saved
+    with pytest.raises(EngineError, match="Gateway settings have changed since this set was saved; save it again."):
+        switch(sw, "a")
+    assert sw.policy().rules == [] and sw.store.history()[-1]["kind"] == "save_set"
+
+
+def test_apply_rechecks_the_set_file_and_fingerprint_under_the_lock(sw):
+    """The checks in switch_to_set run before the proposal; apply repeats them under its lock."""
+    saved(sw, "a", "A", [CID])
+    real = sw.apply
+
+    def edit_then_apply(*a, **k):
+        sw.config.allow_quic = True
+        return real(*a, **k)
+    sw.apply = edit_then_apply
+    with pytest.raises(EngineError, match="Gateway settings have changed"):
+        switch(sw, "a")
+    sw.config.allow_quic = False
+
+    def resave_then_apply(*a, **k):
+        rulesets.write(sw.config.sets_dir, make_set("a", "A", [IOT],
+                                                    rulesets.config_fingerprint((Rule.from_dict(IOT),), sw.config)))
+        return real(*a, **k)
+    sw.apply = resave_then_apply
+    with pytest.raises(EngineError, match="This set was changed since you opened this page"):
+        switch(sw, "a")
+    assert sw.policy().rules == [] and sw.store.history()[-1]["kind"] == "save_set"
+
+    saved(sw, "a", "A", [CID])
+
+    def change_rules_then_apply(*a, **k):    # another change lands between propose and apply
+        sw.store.save_policy(apply_ops(sw.policy(), [add(WIN)], source="x"))
+        return real(*a, **k)
+    sw.apply = change_rules_then_apply
+    with pytest.raises(EngineError, match="The rules changed since you opened this page"):
+        switch(sw, "a")
+    assert rule_ids(sw) == ["windows-update"] and sw.store.history()[-1]["kind"] == "save_set"
+    assert all(p["state"] == "discarded" for p in sw.store.list_proposals() if p.get("kind") == "switch")
+
+
+def test_failed_keep_check_puts_the_old_rules_back(sw):
+    apply_ok(sw, [add(CID)])
+    nft_before = Path(sw.config.nft_path).read_text()
+    saved(sw, "b", "B", [IOT, WIN])
+    sw.sys.dnsmasq_state = "failed"              # the DNS service did not come back
+    with pytest.raises(EngineError, match="previous rules were put back"):
+        switch(sw, "b")
+    assert rule_ids(sw) == ["cid-services"] and Path(sw.config.nft_path).read_text() == nft_before
+    last = sw.store.history()[-1]
+    assert last["status"] == "failed" and last["summary"] == "Switched to B" and "dnsmasq" in last["error"]
+    assert sw.sys.log[-1] != ["sysctl", "-w", "net.ipv4.ip_forward=0"]
+    sw.sys.dnsmasq_state = "active"
+    sw.sys.ip_forward = "0"                      # routing is not on after the load
+    with pytest.raises(EngineError, match="routing|previous rules"):
+        switch(sw, "b")
+    assert rule_ids(sw) == ["cid-services"]
+
+
+def test_routing_off_after_the_switch_puts_the_old_rules_back(sw):
+    apply_ok(sw, [add(CID)])
+    saved(sw, "b", "B", [IOT])
+    real_run = sw.sys.run
+
+    def run(cmd, *a, **k):
+        if cmd[:2] == ["nft", "-f"] and sw.store.history()[-1].get("status") == "applying":
+            sw.sys.ip_forward = "0"          # the load somehow left routing off
+        return real_run(cmd, *a, **k)
+    sw.sys.run = run
+    with pytest.raises(EngineError, match="routing was not on"):
+        switch(sw, "b")
+    assert rule_ids(sw) == ["cid-services"] and sw.store.history()[-1]["status"] == "failed"
+
+
+def test_failed_keep_check_and_failed_restore_needs_repair(sw):
+    apply_ok(sw, [add(CID)])
+    saved(sw, "b", "B", [IOT])
+    sw.sys.dnsmasq_state = "failed"
+    real_restore = sw._restore_locked
+    sw._restore_locked = lambda change_id, live: (real_restore(change_id, live), "simulated restore failure")[1]
+    with pytest.raises(EngineError, match="repair"):
+        switch(sw, "b")
+    assert sw.store.history()[-1]["status"] == "needs_repair"
+    assert "repair" in sw.switch_blocked()
+
+
+def test_switch_refused_when_rules_not_loaded_or_routing_off(sw):
+    saved(sw, "a", "A", [CID])
+    sw.sys.table = False
+    assert sw.switch_blocked()
+    with pytest.raises(EngineError):
+        switch(sw, "a")
+    sw.sys.table = True
+    sw.sys.ip_forward = "0"
+    with pytest.raises(EngineError, match="[Rr]outing"):
+        switch(sw, "a")
+    assert sw.policy().rules == [] and not [c for c in sw.sys.log if c[:2] == ["nft", "-f"]]
+
+
+def test_switch_is_blocked_while_a_change_waits_or_needs_repair(sw):
+    saved(sw, "a", "A", [CID])
+    assert sw.switch_blocked() is None
+    e = sw.apply(sw.propose([add(IOT)], "iot")["id"], approved_by="t")   # left waiting
+    assert "waiting" in sw.switch_blocked()
+    with pytest.raises(EngineError, match="waiting"):
+        switch(sw, "a")
+    sw.confirm(e["id"])
+    sw.store.update_history(e["id"], status="needs_repair")
+    assert "repair" in sw.switch_blocked()
+    with pytest.raises(EngineError, match="repair"):
+        switch(sw, "a")
+    sw.store.update_history(e["id"], status="confirmed")
+    for marker, word in (("init-pending", "switch-on"), ("reset-pending", "reset"), ("off-pending", "off")):
+        (sw.store.dir / marker).write_text("{}")
+        assert word in sw.switch_blocked().lower()
+        with pytest.raises(EngineError):
+            switch(sw, "a")
+        (sw.store.dir / marker).unlink()
+    (sw.store.dir / "init-confirmed").unlink()
+    assert "off" in sw.switch_blocked().lower()
+    sw.config.status_page_can_switch_sets = False
+    assert "status_page_can_switch_sets" in sw.switch_blocked()
+    assert rule_ids(sw) == ["aws-iot"]
+
+
+def test_switching_to_no_rules_empties_the_list(sw):
+    with_lan_records(sw, [CID, IOT])
+    entry = switch(sw, "no-rules")
+    assert sw.policy().rules == [] and entry["summary"] == "Switched to No rules (block everything)"
+    assert sw.policy().port_forwards and sw.policy().reservations
+    assert ["conntrack", "-F"] in sw.sys.log      # narrowing cuts connections (rule 15)
+    assert sw.status()["rule_sets"]["in_force"] == "no-rules"
+
+
+def test_a_page_apply_can_only_replace_rules(sw):
+    p = sw.propose([add(CID)], "cid")
+    with pytest.raises(EngineError):
+        sw.apply(p["id"], approved_by="page", origin="page")      # a change never through the page
+    p = sw.propose([{"op": "replace_all", "rules": [CID]}], "cid")
+    with pytest.raises(EngineError):
+        sw.apply(p["id"], approved_by="page", origin="page")      # nor a replace_all that is not a switch
+    sp = sw.propose([{"op": "replace_all", "rules": []}, add(CID)], "mixed", via="status page",
+                    _extra={"kind": "switch", "set_id": "no-rules", "set_file_hash": "builtin",
+                            "config_fingerprint": ""})
+    with pytest.raises(EngineError, match="replace"):
+        sw.apply(sp["id"], approved_by="page", origin="page")
+    assert sw.policy().rules == [] and sw.store.history() == []
+
+
+def test_switch_proposals_are_only_applied_by_the_page(sw):
+    saved(sw, "a", "A", [CID])
+    p = sw.propose([{"op": "replace_all", "rules": [CID]}], "Switched to A", via="status page",
+                   _extra={"kind": "switch", "set_id": "a",
+                           "set_file_hash": rulesets.file_hash(sw.config.sets_dir, "a"),
+                           "config_fingerprint": rulesets.load(sw.config.sets_dir, "a", sw.config).config_fingerprint})
+    assert p["id"] not in [x["id"] for x in sw.open_proposals()]
+    sw.config.chat_can_apply = True
+    for origin in ("human", "chat"):
+        with pytest.raises(EngineError, match="status page"):
+            sw.apply(p["id"], approved_by="t", origin=origin)
+    with pytest.raises(EngineError):
+        sw.approve_set_change(p["id"], "owner")
+    assert sw.policy().rules == []
+
+
+def test_the_page_can_never_save_or_delete_sets(sw):
+    p = sw.propose_set_save("a", "A", [CID])
+    for origin in ("page", "status page", "anything"):
+        with pytest.raises(EngineError):
+            sw.approve_set_change(p["id"], "page", origin=origin)
+    assert not (sw.config.sets_dir / "a.json").exists()
+
+
+def test_a_switch_can_be_undone(sw):
+    apply_ok(sw, [add(CID), add(IOT)])
+    saved(sw, "b", "B", [WIN])
+    entry = switch(sw, "b")
+    assert rule_ids(sw) == ["windows-update"]
+    undo = sw.propose_undo(entry["id"])
+    apply_ok_id = sw.apply(undo["id"], approved_by="t")["id"]
+    sw.confirm(apply_ok_id)
+    assert rule_ids(sw) == ["aws-iot", "cid-services"]

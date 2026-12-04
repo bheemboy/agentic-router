@@ -807,7 +807,7 @@ class Engine:
                     raise PolicyError(f"{hostname} is leased at {addr} by {lease['mac']}")
 
     def propose(self, ops: list[dict], summary: str, command: str = "", via: str = "cli",
-                expected_base: Policy | None = None) -> dict:
+                expected_base: Policy | None = None, _extra: dict | None = None) -> dict:
         if not isinstance(ops, list) or not ops:
             raise PolicyError("a change needs at least one operation")
         command = clean_text(command, 500)
@@ -836,6 +836,7 @@ class Engine:
             "diff": describe_diff(before, after),
             "warnings": warnings,
             "state": "waiting",  # waiting -> applied | discarded
+            **(_extra or {}),  # e.g. a rule-set switch's kind and set binding, saved with it in one write
         }
         self.store.save_proposal(prop)
         return prop
@@ -976,6 +977,8 @@ class Engine:
 
     def approve_set_change(self, proposal_id: str, approved_by: str, origin: str = "human") -> dict:
         """Carry out a save or delete a person approved. Returns the history entry."""
+        if origin not in ("human", "chat"):  # the status page can never save or delete a set
+            raise EngineError("saving or deleting a rule set needs the owner's yes at the command line or in chat")
         with self._lock():
             if origin == "chat":
                 self._require_chat_permission()
@@ -1034,16 +1037,160 @@ class Engine:
                          for s in sets],
                 "in_force": current.id if current else None, "problems": problems}
 
+    # ------------------------------------------------------------ rule sets: switching (status page)
+    # A switch replaces the live allow rules with a saved set's. It is a `replace_all` proposal of
+    # kind "switch", applied at once by `apply(origin="page")` and kept by the gateway's own keep
+    # checks instead of the rollback timer: a set holds outbound allow rules only, so it can't
+    # change admin access. Nothing but `switch_to_set` makes or applies such a proposal.
+    SET_CHANGED = "This set was changed since you opened this page. Reload it and try again."
+    SETTINGS_CHANGED = "Gateway settings have changed since this set was saved; save it again."
+    RULES_CHANGED = "The rules changed since you opened this page. Nothing was changed."
+
+    def policy_hash(self) -> str:
+        """Fingerprint of the live policy, for the page to send back with a switch."""
+        return _policy_hash(self.policy())
+
+    def _require_page_permission(self) -> None:
+        """The status page may switch sets only while config.yaml says so right now (like rule 22).
+        Called under the lock."""
+        self._reload_config()
+        if not self.config.status_page_can_switch_sets:
+            raise EngineError("switching rule sets from the status page is turned off "
+                              "(status_page_can_switch_sets in config.yaml), so nothing was changed")
+
+    def switch_blocked(self) -> str | None:
+        """Why the status page can't switch sets right now, or None. Reads only."""
+        try:
+            if not self.config.status_page_can_switch_sets:
+                return ("Switching rule sets from this page is turned off "
+                        "(status_page_can_switch_sets in config.yaml).")
+            if self.reset_unfinished():
+                return "A reset of the gateway has not finished."
+            if self.off_unfinished():
+                return "The firewall is being switched off and that has not finished."
+            if self._init_marker() is not None:
+                return "A switch-on is waiting for confirmation."
+            if not self.is_activated():
+                return "The firewall is off."
+            if self.needs_repair():
+                return "A change needs repair on the gateway (fw-agent repair)."
+            pend = self.pending_change()
+            if pend:
+                return f"Change {pend['id']} is waiting for confirmation."
+            if self.page_state() != "protecting":
+                return "The firewall is not protecting right now."
+        except Exception as e:  # reads only; anything unreadable blocks
+            return f"The gateway's state could not be read ({e.__class__.__name__})."
+        return None
+
+    def _set_binding(self, set_id: str) -> tuple[rulesets.RuleSet, str]:
+        """The set as its file says now, and the hash of that file ("builtin" for the built-in set)."""
+        try:
+            s = rulesets.load(self.config.sets_dir, set_id, self.config)
+        except (PolicyError, ValueError, TypeError) as e:
+            raise EngineError(f"this rule set can't be used ({e}). Nothing was changed.") from e
+        file_hash = "builtin" if set_id == rulesets.EMPTY_ID else rulesets.file_hash(self.config.sets_dir, set_id)
+        if file_hash is None:
+            raise EngineError(self.SET_CHANGED)
+        return s, file_hash
+
+    def _routing_state(self) -> str:
+        return self.sys.run(["sysctl", "-n", "net.ipv4.ip_forward"], check=False, mutating=False).strip()
+
+    def _check_switch_locked(self, prop: dict, before: Policy) -> None:
+        """Under the lock, after config was re-read: only `replace_all`, the set file is the one the
+        page showed, what the config adds to its rules is what was saved, and the gateway is
+        loaded and routing (rule 21) before anything goes live."""
+        if not all(isinstance(op, dict) and op.get("op") == "replace_all" for op in prop["ops"]):
+            raise EngineError("the status page can only replace the allow rules with a saved set")
+        set_id = prop.get("set_id")
+        if not isinstance(set_id, str):
+            raise EngineError(self.SET_CHANGED)
+        s, file_hash = self._set_binding(set_id)
+        if file_hash != prop.get("set_file_hash"):
+            raise EngineError(self.SET_CHANGED)
+        after = apply_ops(before, prop["ops"], source=prop.get("command", ""))
+        if rulesets.comparable(after.rules) != rulesets.comparable(s.rules):
+            raise EngineError(self.SET_CHANGED)
+        if set_id != rulesets.EMPTY_ID and (
+                prop.get("config_fingerprint") != s.config_fingerprint
+                or rulesets.config_fingerprint(s.rules, self.config) != s.config_fingerprint):
+            raise EngineError(self.SETTINGS_CHANGED)
+        if self.sys.dry_run:
+            return
+        if self._table_state() is not True:
+            raise EngineError("the firewall's rules are not loaded right now (or that could not be checked), "
+                              "so nothing was changed")
+        if self._routing_state() != "1":
+            raise EngineError("routing is not switched on right now (or that could not be checked), "
+                              "so nothing was changed")
+
+    def _keep_checks(self) -> None:
+        """After a switch went live: keep it only if the rules are loaded, routing is on and the DNS
+        service is running. Raises otherwise (or when it can't tell), so the caller restores."""
+        if self.sys.dry_run:
+            return
+        if self._table_state() is not True:
+            raise EngineError("after the switch the firewall's rules were not loaded (or that could not be checked)")
+        if self._routing_state() != "1":
+            raise EngineError("after the switch routing was not on (or that could not be checked)")
+        active = self.sys.run(["systemctl", "is-active", "dnsmasq"], check=False, mutating=False).strip()
+        if active != "active":
+            raise EngineError(f"after the switch the DNS service (dnsmasq) was not running "
+                              f"(systemctl is-active: {active or 'no answer'})")
+
+    def switch_to_set(self, set_id: str, shown_hash: str, set_hash: str, client: str) -> dict:
+        """Replace the live allow rules with a saved set's, for the status page. `shown_hash` is the
+        policy hash the page was built from, `set_hash` the file hash of the set it previewed
+        ("builtin" for the built-in set). Returns the confirmed history entry; raises EngineError
+        with a plain message, with the previous rules in force, on any refusal or failure."""
+        # No lock is held here: propose, apply and discard take it themselves (flock is not re-entrant).
+        with self._lock():
+            self._reload_config()
+        blocked = self.switch_blocked()
+        if blocked:
+            raise EngineError(f"{blocked} Nothing was changed.")
+        if not all(isinstance(v, str) for v in (set_id, shown_hash, set_hash)):
+            raise EngineError("the request was incomplete. Nothing was changed.")
+        s, file_hash = self._set_binding(set_id)
+        if file_hash != set_hash:
+            raise EngineError(self.SET_CHANGED)
+        if set_id != rulesets.EMPTY_ID and rulesets.config_fingerprint(s.rules, self.config) != s.config_fingerprint:
+            raise EngineError(self.SETTINGS_CHANGED)
+        if self.policy_hash() != shown_hash:
+            raise EngineError(self.RULES_CHANGED)
+        prop = self.propose([{"op": "replace_all", "rules": rulesets._rule_dicts(s.rules)}],
+                            f"Switched to {s.name}", via="status page",
+                            _extra={"kind": "switch", "set_id": s.id, "set_file_hash": file_hash,
+                                    "config_fingerprint": s.config_fingerprint})
+        try:
+            if prop["base_hash"] != shown_hash:
+                raise EngineError(self.RULES_CHANGED)
+            return self.apply(prop["id"], approved_by=f"status page from {clean_text(str(client), 40)}",
+                              rollback=False, origin="page")
+        finally:
+            try:
+                self.discard(prop["id"])  # discards only a proposal still waiting: it never lingers
+            except Exception:
+                pass
+
     # ------------------------------------------------------------ apply
     def apply(self, proposal_id: str, approved_by: str, rollback: bool = True, origin: str = "human",
               side: str = "unknown") -> dict:
         """Apply a proposal a human approved. Raises EngineError with the old state restored on failure.
         origin="chat" marks a call made by the chat assistant's own tools. `side` is where the
         caller is connected from ("lan", "wan" or "unknown"); the lockout test uses it to decide
-        which side must show a new login before the change is kept."""
+        which side must show a new login before the change is kept.
+        origin="page" is a rule-set switch from the status page (`switch_to_set`): never a timer,
+        kept only if the keep checks pass after it went live."""
+        page = origin == "page"
+        if page:
+            rollback = False
         with self._lock():
             if origin == "chat":
                 self._require_chat_permission()
+            elif page:
+                self._require_page_permission()
             self._recover_expired_locked()
             self._refuse_if_broken()
             self._refuse_if_reset_unfinished()
@@ -1058,7 +1205,12 @@ class Engine:
             if pend:
                 raise EngineError(f"change {pend['id']} is still waiting for confirmation; confirm it or let it roll back first")
             prop = self.store.load_proposal(proposal_id)
-            if prop.get("kind", "change") != "change":
+            kind = prop.get("kind", "change")
+            if kind == "switch" and not page:
+                raise EngineError("this proposal switches rule sets; only the status page applies it")
+            if page and kind != "switch":
+                raise EngineError("the status page can only switch to a saved rule set")
+            if kind not in ("change", "switch"):
                 raise EngineError("this proposal saves or deletes a rule set; it is approved with "
                                   "`fw-agent approve`, never applied as a change")
             if prop.get("applied") or prop.get("state", "waiting") != "waiting":
@@ -1072,7 +1224,11 @@ class Engine:
             self._preflight(need_lan_address=False)
             before = self.policy()
             if _policy_hash(before) != prop["base_hash"]:
+                if page:
+                    raise EngineError(self.RULES_CHANGED)
                 raise EngineError("the rules changed since this was proposed; propose it again")
+            if page:
+                self._check_switch_locked(prop, before)
             after = apply_ops(before, prop["ops"], source=prop["command"])
             validate_policy(after, self.config)
             self._check_live_lan(before, after)
@@ -1095,7 +1251,7 @@ class Engine:
                     "via": prop["via"], "approved_by": clean_text(approved_by, 60), "diff": prop["diff"],
                     "before": before.to_dict(), "after": after.to_dict(),
                     "status": "applying", "confirm_by": deadline.isoformat() if rollback else None,
-                    "applied_origin": "chat" if origin == "chat" else "human",
+                    "applied_origin": origin if origin in ("chat", "page") else "human",
                     "applied_side": side if side in ("lan", "wan") else "unknown",
                 }
                 self.store.append_history(entry)
@@ -1113,6 +1269,8 @@ class Engine:
                 if not narrows:
                     self._retire_forward_sessions(before, after)
                 self.store.save_policy(after)
+                if page:
+                    self._keep_checks()  # a failure takes the restore path below (failed / needs_repair)
             except Exception as e:
                 restore_err = self._restore_locked(change_id, live=True)
                 if restore_err:

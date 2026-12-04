@@ -52,6 +52,10 @@ class FakeSystem(System):
         # the row names no process. None for the whole list: the question can't be answered.
         self.listeners: list[tuple] | None = [("0.0.0.0", 22, "sshd")]
         self.web_pid, self.web_pid_known = 4242, True   # the status-page service's process id
+        # What `systemctl is-active dnsmasq` and `sysctl -n net.ipv4.ip_forward` answer (the keep
+        # checks of a rule-set switch). Set either to something else to make that check fail.
+        self.dnsmasq_state = "active"
+        self.ip_forward = "1"
 
     def has(self, command):
         return command not in getattr(self, "missing", ())
@@ -88,6 +92,10 @@ class FakeSystem(System):
                 users = ",".join(f'("{n}",pid={i},fd=3)' for n, i in owners)
                 out += f"LISTEN 0 128 {a}:{p} 0.0.0.0:*" + (f" users:({users})" if users else "") + "\n"
             return out
+        if cmd == ["systemctl", "is-active", "dnsmasq"]:
+            return f"{self.dnsmasq_state}\n"
+        if cmd == ["sysctl", "-n", "net.ipv4.ip_forward"]:
+            return f"{self.ip_forward}\n"
         if cmd[:3] == ["systemctl", "show", "fwagent-web"]:
             return f"{self.web_pid}\n" if self.web_pid_known else ""
         if cmd[:3] == ["sshd", "-T", "-C"]:
