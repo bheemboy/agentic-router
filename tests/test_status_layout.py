@@ -824,8 +824,3 @@ def test_status_lines_show_tunnels_and_problem():
     assert wan_admin_lines({"tunnel_account": None, "tunnel_problem": None}) == []
 
 
-def test_readme_tunnel_block_closes_socket_forwarding():
-    from pathlib import Path
-    text = (Path(__file__).resolve().parent.parent / "README.md").read_text()
-    for line in ("AllowStreamLocalForwarding no", "PermitOpen any", "PermitUserRC no", "AllowTcpForwarding local"):
-        assert line in text

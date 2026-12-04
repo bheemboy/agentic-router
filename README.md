@@ -204,8 +204,11 @@ Set it up in this order:
 
 `fw-agent` checks the account at `init` and before every change. The account must exist, must not
 be root, must have a user number of 1000 or more (and not 65534), and must not be in the `sudo`
-group. It also asks the SSH server what it would let that account do, and refuses if the answer
-is not the block above or can't be found out. If the account is deleted or recreated later,
+group. It also asks the SSH server what it would let that account do, and refuses unless the answer
+shows local forwarding only, no socket forwarding, no terminal, no X11, no agent forwarding, no
+user rc file, and a forced command (any command, not "none"), or if it can't be found out. It does
+not check `PermitOpen` or which command is forced: the block above is what we recommend, but only
+the settings just listed are enforced by the check. If the account is deleted or recreated later,
 changes are refused and the message names the user number it was set up with: recreate the
 account with that number, or restart the gateway.
 
@@ -216,8 +219,16 @@ ssh -i tunnel-key -N -L 13389:192.168.10.20:3389 admin@<gateway>
 ```
 
 Then they point their remote desktop client at `localhost:13389`. Always use `-N`: without it the
-client closes at once, because the account has no shell. To reach an SSH server on the LAN, use
-`ssh -i tunnel-key -J admin@<gateway> user@192.168.10.30`.
+client closes at once, because the account has no shell. To reach an SSH server on the LAN, add an entry to
+`~/.ssh/config`, so the tunnel key is used only for the gateway:
+```
+Host gw-tunnel
+    HostName <gateway>
+    User admin
+    IdentityFile ~/path/to/tunnel-key
+```
+then run `ssh -J gw-tunnel user@192.168.10.30`. The final device is reached with the colleague's
+own login for that device, not the tunnel key.
 
 On Windows, the key file must be readable only by the person using it: run
 `icacls tunnel-key /inheritance:r /grant:r "%USERNAME%:R"`. PuTTY needs the key converted to a

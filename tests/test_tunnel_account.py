@@ -423,3 +423,26 @@ def test_dry_run_show_config_prints_the_note(tmp_path, capsys):
     out = capsys.readouterr()
     assert "skuid" not in out.out
     assert "fwagent-no-such-account for SSH tunnels is not on this machine" in out.err
+
+
+def _match_block(lines):
+    """The lines of a `Match User admin` block (indentation ignored), up to the first line that
+    is not part of it."""
+    lines = [l.strip() for l in lines]
+    i = lines.index("Match User admin")
+    block = [lines[i]]
+    for l in lines[i + 1:]:
+        if not l or l.startswith("```") or l.startswith("systemctl"):
+            break
+        block.append(l)
+    return block
+
+
+def test_readme_match_block_is_the_one_the_engine_suggests(tmp_path):
+    readme = (Path(__file__).resolve().parent.parent / "README.md").read_text().splitlines()
+    eng, _, _ = tunnel_engine(tmp_path)
+    ssh_says_for_admin(eng, allowtcpforwarding="yes")
+    with pytest.raises(EngineError) as err:
+        eng.activate_initial()
+    suggested = _match_block(str(err.value).splitlines())
+    assert len(suggested) > 5 and _match_block(readme) == suggested

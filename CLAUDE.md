@@ -391,9 +391,10 @@ working remotely over the WAN port.
    never depend on policy and are left out of rule-set fingerprints (rule 44). Account checks
    (`_tunnel_account_problem`): it exists, is not root, has a user number of 1000 or more and not
    65534, and is not in the `sudo` group; `_tunnel_ssh_problem` asks the SSH server for the
-   account's settings (the `Match User` block in the README: local forwarding only, no sockets,
-   `PermitOpen any`, no TTY, no X11, no agent, no user rc, `ForceCommand /usr/sbin/nologin`), and
-   "could not check" refuses. Old records compare missing tunnel keys as None (tunnels off). It
+   account's settings and requires: local forwarding only, no socket forwarding, no TTY, no X11,
+   no agent forwarding, no user rc, and a forced command that is not "none". It does not check
+   `PermitOpen` or which command is forced (the README recommends a fuller block). "Could not
+   check" refuses. Old records compare missing tunnel keys as None (tunnels off). It
    is shown only on Settings and in `fw-agent status` (and as a problem item on the status page),
    never on the Firewall page or Overview, and not while a switch-on is waiting (rule 42). Like
    rule 38, it is there to catch mistakes: a tunnel login counts as a new SSH login.
