@@ -34,7 +34,7 @@ from pathlib import Path
 from .compiler import (
     TABLE, compile_dnsmasq, compile_nft, dnsmasq_problems, domain_set_base, domain_set_names,
 )
-from .config import Config, ConfigError, load_config
+from .config import ACCOUNT_NAME, Config, ConfigError, load_config
 from . import rulesets
 from .policy import (
     ENGINE_FIELDS, Policy, PolicyError, Store, _rule_from_op, apply_ops, atomic_write, clean_text, describe_diff, describe_rule,
@@ -119,7 +119,6 @@ class System:
 # Accounts the SSH check asks about besides root: people's accounts (Debian's UID_MIN and up,
 # except nobody). A name `sshd -T -C user=...` can't carry safely is "could not check".
 PERSON_UID_MIN, NOBODY_UID = 1000, 65534
-_ACCOUNT_NAME = re.compile(r"[A-Za-z0-9_.][A-Za-z0-9_.-]*\$?")
 
 
 def _policy_hash(policy: Policy) -> str:
@@ -338,7 +337,7 @@ class Engine:
             return f"could not list the accounts on this machine, so the SSH server's settings could not be checked ({e})"
         users = ["root"] + sorted(set(people) - {"root"})
         for name in users:
-            if not _ACCOUNT_NAME.fullmatch(name):
+            if not ACCOUNT_NAME.fullmatch(name):
                 return f"could not check the SSH server's settings for the account {name!r} (an unusual name)"
         nets = [ipaddress.ip_network(n) for n in sources]
         # Stand-in addresses are always asked about too: the rule is "every address except the

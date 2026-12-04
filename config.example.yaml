@@ -20,6 +20,7 @@ admin:
   # wan_sources: any              # SSH from the WAN port, keys only (fw-agent checks that passwords
   #                               # are refused there). Or a list: [198.51.100.0/24]
   # wan_status_page: true         # the view-only status page can be opened from the WAN port
+  # tunnel_account: admin         # this one Linux account may SSH-tunnel to LAN devices, and nowhere else
 
 # Name devices so rules can target them ("allow Spotify on office-pc-1").
 # Optional fixed IP; MAC is what the firewall matches on.

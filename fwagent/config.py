@@ -14,6 +14,7 @@ DEFAULT_CONFIG_PATH = Path(os.environ.get("FWAGENT_CONFIG", "/etc/fwagent/config
 _IFNAME = re.compile(r"[A-Za-z0-9_.\-]{1,15}")
 _MAC = re.compile(r"([0-9a-f]{2}:){5}[0-9a-f]{2}")
 _NAME = re.compile(r"[a-z0-9][a-z0-9\-]{0,40}")
+ACCOUNT_NAME = re.compile(r"[A-Za-z0-9_.][A-Za-z0-9_.-]*\$?")  # a Linux account name
 
 
 class ConfigError(ValueError):
@@ -52,6 +53,8 @@ class Config:
     sets_dir: Path = Path("/var/lib/fwagent-sets")
     wan_sources: list[str] | None = None  # who may reach SSH on the WAN port; None = nobody
     wan_status_page: bool = False  # the view-only status page is reachable from the WAN port
+    tunnel_account: str | None = None  # the one account allowed to tunnel to LAN devices; None = off
+    tunnel_uid: int | None = None  # its user number; filled in by the engine, never read from YAML
 
     @property
     def lan_ip(self) -> str:
@@ -174,6 +177,11 @@ def parse_config(raw: dict) -> Config:
         _require(0 < p < 65536, f"bad port {p}")
     wan_sources = _wan_sources(admin.get("wan_sources"))
     wan_status_page = _bool(admin, "wan_status_page", False)
+    tunnel_account = admin.get("tunnel_account")
+    if tunnel_account is not None:
+        _require(isinstance(tunnel_account, str) and bool(ACCOUNT_NAME.fullmatch(tunnel_account))
+                 and tunnel_account != "root",
+                 "admin.tunnel_account must be the name of a Linux account (not root)")
     if wan_sources is not None:
         _require(bool(admin_ports), "admin.tcp_ports must list the SSH port when admin.wan_sources is set")
     if wan_sources is not None or wan_status_page:
@@ -219,4 +227,5 @@ def parse_config(raw: dict) -> Config:
         sets_dir=Path(paths.get("sets_dir", "/var/lib/fwagent-sets")),
         wan_sources=wan_sources,
         wan_status_page=wan_status_page,
+        tunnel_account=tunnel_account,
     )
