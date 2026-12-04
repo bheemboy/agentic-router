@@ -327,6 +327,7 @@ class Engine:
                     f"    Match User {name}\n"
                     "        AllowTcpForwarding local\n"
                     "        AllowStreamLocalForwarding no\n"
+                    "        PermitOpen any\n"
                     "        PermitTTY no\n"
                     "        X11Forwarding no\n"
                     "        AllowAgentForwarding no\n"

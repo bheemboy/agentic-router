@@ -246,6 +246,8 @@ def _needs_a_person(st: dict) -> str:
     wa = st.get("wan_admin") or {}
     if wa.get("ssh_problem"):
         add(f'<b>SSH from the WAN side is open, but it is not key-only.</b> {escape(str(wa["ssh_problem"]))}. Fix the SSH server settings on the gateway.', "no", "Not safe")
+    if wa.get("tunnel_problem") and not init_pending:
+        add(f'<b>SSH tunnels need attention.</b> {escape(str(wa["tunnel_problem"]))}', "no", "Not safe")
     if st["pending"]:
         p = st["pending"]
         add(f'Change "{escape(str(p.get("summary", "")))}" is applied and waiting for its lockout test. '
@@ -564,6 +566,13 @@ def render_settings(view: dict) -> str:
     lan_admin = ("SSH on port " + ports if ports else "SSH") + f" · this status page on port {a.get('web_port')}"
     src = a.get("wan_sources_plain")
     yn = lambda b: "Yes" if b else "No"
+    tunnel = a.get("tunnel_account")
+    if init_pending:
+        tunnel_text = "Cannot say until the switch-on is confirmed"
+    elif tunnel and not off:
+        tunnel_text = f"The account {tunnel} can reach any device on the LAN, nothing else"
+    else:
+        tunnel_text = "Off"
     admin_notes = note(admin_note) + note(differs)
     dl = lambda rows: "<dl>" + "".join(f"<dt>{escape(k)}</dt><dd>{escape(v)}</dd>" for k, v in rows) + "</dl>"
     first = [("Unconfirmed changes undo after", f"{view.get('rollback_seconds')} seconds · applies from the next change"),
@@ -587,7 +596,8 @@ def render_settings(view: dict) -> str:
             + card("Admin access", admin_notes, [
                 ("From the LAN", lan_admin),
                 ("SSH from the internet side", f"With a key, from {src}" if src else "Off"),
-                ("Status page from the internet side", "On" if a.get("wan_status_page") else "Off")])
+                ("Status page from the internet side", "On" if a.get("wan_status_page") else "Off"),
+                ("SSH tunnels for colleagues", tunnel_text)])
             + behaviour)
 
 

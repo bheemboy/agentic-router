@@ -157,6 +157,82 @@ Things to know:
 - The status page from the WAN side still needs its password. Anyone holding it can see what your
   network is allowed to reach.
 
+### SSH tunnels for colleagues
+
+Use this when colleagues on the internet side need to reach a device on your LAN (a remote desktop,
+a web page, another SSH server) without getting any access to the gateway. They log in to one
+shared account on the gateway, and the firewall limits what that account can do:
+
+- It **can** open a tunnel to any device on the LAN, and nothing else.
+- It **cannot** reach the internet, the gateway itself (other than looking up names), or anything
+  that is not a device on the LAN. It has no shell and no way to run commands.
+- From a LAN device, the allow rules apply as usual: a tunnel does not skip them.
+
+Set it up in this order:
+
+1. Make a new account for it. Use a new one: never an account that has sudo rights of any kind
+   (such as your own login), and never one in the `docker`, `adm` or `shadow` groups. Only the
+   `sudo` group is checked for you.
+   ```
+   sudo adduser --disabled-password --gecos "" admin
+   ```
+2. Make one shared key without a passphrase, and put its public half in the account's
+   `authorized_keys` (`~admin/.ssh/authorized_keys`, owned by `admin`, mode 600). Give colleagues the
+   private file `tunnel-key`.
+   ```
+   ssh-keygen -t ed25519 -N "" -f tunnel-key
+   ```
+3. Tell the SSH server what the account may do. Add this to the end of
+   `/etc/ssh/sshd_config.d/50-fwagent.conf`, check it with `sshd -t`, then run
+   `systemctl reload ssh`:
+   ```
+   Match User admin
+       AllowTcpForwarding local
+       AllowStreamLocalForwarding no
+       PermitOpen any
+       PermitTTY no
+       X11Forwarding no
+       AllowAgentForwarding no
+       PermitUserRC no
+       ForceCommand /usr/sbin/nologin
+   ```
+4. Add the account to `admin:` in `config.yaml`, then run `sudo fw-agent init`:
+   ```yaml
+   admin:
+     tunnel_account: admin
+   ```
+
+`fw-agent` checks the account at `init` and before every change. The account must exist, must not
+be root, must have a user number of 1000 or more (and not 65534), and must not be in the `sudo`
+group. It also asks the SSH server what it would let that account do, and refuses if the answer
+is not the block above or can't be found out. If the account is deleted or recreated later,
+changes are refused and the message names the user number it was set up with: recreate the
+account with that number, or restart the gateway.
+
+How colleagues use it (they need the file `tunnel-key` and the gateway's address):
+
+```
+ssh -i tunnel-key -N -L 13389:192.168.10.20:3389 admin@<gateway>
+```
+
+Then they point their remote desktop client at `localhost:13389`. Always use `-N`: without it the
+client closes at once, because the account has no shell. To reach an SSH server on the LAN, use
+`ssh -i tunnel-key -J admin@<gateway> user@192.168.10.30`.
+
+On Windows, the key file must be readable only by the person using it: run
+`icacls tunnel-key /inheritance:r /grant:r "%USERNAME%:R"`. PuTTY needs the key converted to a
+`.ppk` file with PuTTYgen.
+
+Things to know:
+- **One key for everyone.** To take access away from one person, make a new key and give it to
+  everyone else.
+- **A tunnel login counts as a new SSH login** for `fw-agent confirm`, so it can satisfy the
+  lockout test. The test shows that someone got in, not who.
+- **Names can be looked up.** The gateway's own name service (DNS) is allowed for this account, so
+  a tunnel can look up names. We accept that as a small leak: names can be looked up, nothing else.
+- Status: `fw-agent status` and the Settings page show whether tunnels are on, and warn if the
+  account or the SSH settings no longer match.
+
 ### Checks worth doing on the first install
 ```
 nft list table inet fwagent        # the rules are loaded

@@ -173,8 +173,9 @@ def cmd_do(engine: Engine, text: str, yes: bool) -> int:
     return apply_interactive(engine, prop, yes)
 
 
-def wan_admin_lines(wa: dict) -> list[str]:
-    """Status lines about admin access from the WAN port; nothing when it is off."""
+def wan_admin_lines(wa: dict, init_pending: bool = False) -> list[str]:
+    """Status lines about admin access from the WAN port; nothing when it is off. The tunnel lines
+    are left out while a switch-on is waiting: the old record may no longer be what runs (rule 42)."""
     out = []
     parts = ([f"SSH with a key from {wa['ssh_sources']}"] if wa.get("ssh_sources") else []) \
         + (["status page"] if wa.get("status_page") else [])
@@ -182,6 +183,10 @@ def wan_admin_lines(wa: dict) -> list[str]:
         out.append(f"Admin access from the WAN side: {'; '.join(parts)}\n")
     if wa.get("ssh_problem"):
         out.append(f"!! SSH from the WAN side is open, but: {wa['ssh_problem']}\n")
+    if wa.get("tunnel_account") and not init_pending:
+        out.append(f"SSH tunnels: the account {wa['tunnel_account']} can reach any device on the LAN, nothing else\n")
+    if wa.get("tunnel_problem") and not init_pending:
+        out.append(f"!! SSH tunnels: {wa['tunnel_problem']}\n")
     if wa.get("config_differs"):
         out.append("! config.yaml has different admin settings that are not in force yet; run: fw-agent init\n")
     return out
@@ -226,7 +231,7 @@ def cmd_status(engine: Engine, as_json: bool) -> int:
         print("!! The firewall is switched on but its rules are NOT loaded right now. Run: fw-agent init\n")
     else:
         print("Default: block everything not allowed below.\n")
-    for line in wan_admin_lines(st.get("wan_admin") or {}):
+    for line in wan_admin_lines(st.get("wan_admin") or {}, bool(st.get("init_pending"))):
         print(line)
     for line in page_lines(st, engine.config):
         print(line)

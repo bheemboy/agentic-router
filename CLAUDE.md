@@ -45,6 +45,7 @@ tests/            pytest suite (no root needed; uses System(dry_run=True))
   test_reset.py               fw-agent reset: what it deletes, refusals, a reset cut short
   test_rule_sets.py           set store, save/delete proposals, switch and keep checks, CLI and chat tools
   test_rule_sets_page.py      the Firewall page dropdown and its one POST: token, origin, wording, escaping
+  test_tunnel_account.py      the tunnel account: config, compiled lines, init record, checks, refusals
 config.example.yaml  starting point for /etc/fwagent/config.yaml
 ```
 `engine.py` is by far the largest module (about 1,800 lines) and holds nearly all the safety logic.
@@ -127,7 +128,8 @@ working remotely over the WAN port.
    rule capabilities, add typed fields plus validation, never a free-form/raw field.
 2. **Protected rules are hard-coded in `compiler.py`** (LAN admin ports + web port, DNS, DHCP,
    NAT, DNS redirect, gateway output; and, only when the admin sets `admin.wan_sources` /
-   `admin.wan_status_page` in config.yaml, SSH and the status page from the WAN port). No policy
+   `admin.wan_status_page` in config.yaml, SSH and the status page from the WAN port; and, only when the
+   admin sets `admin.tunnel_account`, the tunnel lines in the output chain, rule 45). No policy
    content may add, remove or override them.
 3. **Default deny** on input and forward. Outbound allow rules govern LAN -> WAN traffic. Owner-approved port mappings can forward TCP or UDP on a WAN port to a specific LAN address and port. No inbound
    port-forwards from policy without a design discussion with the owner. The two WAN admin rules
@@ -375,6 +377,26 @@ working remotely over the WAN port.
      `approved_by` `status page from <address>`, and `kind` `switch` with `set_id` and `set_name`.
    - `Engine.propose(_extra=...)` takes only `PROPOSAL_EXTRAS` (a switch's kind and set binding) and
      can never override the fields it computes.
+
+### Added for the tunnel account
+45. **The tunnel account limits an SSH account's tunnels to LAN devices, and is never policy.**
+   `admin.tunnel_account` (a Linux account name) is an admin setting like the WAN ones (rules 35, 36):
+   it travels in the `init-pending` record and becomes `init-confirmed`, and `apply`/`repair` refuse
+   when config.yaml differs. The rules use the account's user number, not its name: `init` looks it
+   up and records both, and every change checks the number still matches (a deleted or recreated
+   account is refused, naming the recorded number). The compiled output chain gets four lines for
+   it, in this order (`compiler.tunnel_lines`): accept its established/related traffic, accept DNS
+   to the gateway's own resolver on loopback, accept new TCP connections to the LAN network on the
+   LAN port, then a counted reject (`fwagent:tunnel-refused`) of everything else. They
+   never depend on policy and are left out of rule-set fingerprints (rule 44). Account checks
+   (`_tunnel_account_problem`): it exists, is not root, has a user number of 1000 or more and not
+   65534, and is not in the `sudo` group; `_tunnel_ssh_problem` asks the SSH server for the
+   account's settings (the `Match User` block in the README: local forwarding only, no sockets,
+   `PermitOpen any`, no TTY, no X11, no agent, no user rc, `ForceCommand /usr/sbin/nologin`), and
+   "could not check" refuses. Old records compare missing tunnel keys as None (tunnels off). It
+   is shown only on Settings and in `fw-agent status` (and as a problem item on the status page),
+   never on the Firewall page or Overview, and not while a switch-on is waiting (rule 42). Like
+   rule 38, it is there to catch mistakes: a tunnel login counts as a new SSH login.
 
 ## Conventions
 - Python 3.11+, standard library first. Runtime deps are only PyYAML (+ optional `anthropic`, `mcp`).

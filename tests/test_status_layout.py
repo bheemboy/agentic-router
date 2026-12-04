@@ -742,3 +742,90 @@ def test_set_preview_uses_pills_from_typed_rules():
 def test_settings_intro_is_neutral():
     html = render_settings(view())
     assert "How this gateway is set up." in html and "AI can" not in html and "nor can this page" not in html
+
+
+# --- SSH tunnels for colleagues (tunnel account) ---------------------------------------------
+from fwagent.cli import wan_admin_lines
+
+TUNNEL_ON = "The account admin can reach any device on the LAN, nothing else"
+
+
+def tunnel_view(name="admin", **over):
+    return view(admin=dict(view()["admin"], tunnel_account=name), **over)
+
+
+def test_settings_page_shows_tunnels():
+    html = render_settings(tunnel_view())
+    assert "SSH tunnels for colleagues" in html and TUNNEL_ON in html
+
+
+def test_settings_page_shows_tunnels_off():
+    html = render_settings(view())
+    assert "SSH tunnels for colleagues" in html
+    assert html.split("SSH tunnels for colleagues</dt><dd>", 1)[1].startswith("Off</dd>")
+
+
+def test_tunnel_account_name_is_escaped():
+    html = render_settings(tunnel_view("<b>x"))
+    assert "&lt;b&gt;x" in html and "<b>x" not in html
+
+
+def test_settings_tunnel_row_while_switch_on_pending(tmp_path):
+    eng = reload_pending(tmp_path)
+    (eng.store.dir / "init-confirmed").write_text(json.dumps({"admin": dict(eng._admin_settings(), tunnel_account="admin")}))
+    html = render_settings(eng.settings_view())
+    assert "Cannot say until the switch-on is confirmed" in html and "can reach" not in html
+
+
+def test_settings_tunnel_row_while_off(tmp_path):
+    eng = live_engine(tmp_path, activated=False)
+    eng.config.tunnel_account = "admin"                    # config.yaml names an account
+    html = render_settings(eng.settings_view())
+    assert html.split("SSH tunnels for colleagues</dt><dd>", 1)[1].startswith("Off</dd>")
+    assert "can reach" not in html
+
+
+def tunnel_status(eng, problem="the account changed"):
+    st = eng.status()
+    st["wan_admin"] = dict(st["wan_admin"], tunnel_account="admin", tunnel_problem=problem)
+    return st
+
+
+def test_page_warns_when_the_account_changed(tmp_path):
+    eng = live_engine(tmp_path)
+    apply_ok(eng, [NTP])
+    html = render_overview(tunnel_status(eng, "it <i>moved</i>"))
+    assert "SSH tunnels need attention." in html and "it &lt;i&gt;moved&lt;/i&gt;" in html
+    assert "SSH tunnels need attention" not in render_overview(tunnel_status(eng, None))
+
+
+def test_tunnel_problem_is_not_stated_while_a_switch_on_is_pending(tmp_path):
+    eng = reload_pending(tmp_path)
+    st = tunnel_status(eng)
+    assert st["init_pending"]
+    assert "SSH tunnels need attention" not in render_overview(st)
+    assert not any("SSH tunnels" in l for l in wan_admin_lines(st["wan_admin"], True))
+    assert any("SSH tunnels" in l for l in wan_admin_lines(st["wan_admin"], False))
+
+
+def test_firewall_page_and_overview_do_not_mention_tunnels(tmp_path):
+    eng = live_engine(tmp_path)
+    apply_ok(eng, [NTP])
+    st = eng.status()
+    st["wan_admin"] = dict(st["wan_admin"], tunnel_account="admin")
+    for html in (render_overview(st), render_firewall(st, firewall_admin(eng.settings_view()), eng.page_state())):
+        assert "tunnel" not in html.lower()
+
+
+def test_status_lines_show_tunnels_and_problem():
+    lines = wan_admin_lines({"tunnel_account": "admin", "tunnel_problem": "x"})
+    assert "SSH tunnels: the account admin can reach any device on the LAN, nothing else\n" in lines
+    assert "!! SSH tunnels: x\n" in lines
+    assert wan_admin_lines({"tunnel_account": None, "tunnel_problem": None}) == []
+
+
+def test_readme_tunnel_block_closes_socket_forwarding():
+    from pathlib import Path
+    text = (Path(__file__).resolve().parent.parent / "README.md").read_text()
+    for line in ("AllowStreamLocalForwarding no", "PermitOpen any", "PermitUserRC no", "AllowTcpForwarding local"):
+        assert line in text
