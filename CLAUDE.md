@@ -40,6 +40,7 @@ tests/            pytest suite (no root needed; uses System(dry_run=True))
   test_general_forwarding.py  TCP/UDP port forwards
   test_rdp.py                 older RDP forwards still load and show as TCP forwards
   test_status_layout.py       the six-page layout, old addresses, Settings
+  test_reset.py               fw-agent reset: what it deletes, refusals, a reset cut short
 config.example.yaml  starting point for /etc/fwagent/config.yaml
 ```
 `engine.py` is by far the largest module (about 1,800 lines) and holds nearly all the safety logic.
@@ -47,7 +48,7 @@ config.example.yaml  starting point for /etc/fwagent/config.yaml
 ## Command-line and chat surface
 `fw-agent` subcommands (`cli.py`): `do` (plain-English change; also the default when given a
 sentence), `status`, `rules`, `history`, `proposals`, `approve`, `discard`, `undo`, `repair`,
-`confirm`, `init`, `off`, `show-config`, `hash-password`, `web`, `mcp`; and for the system only:
+`confirm`, `init`, `off`, `reset`, `show-config`, `hash-password`, `web`, `mcp`; and for the system only:
 `boot`, `refresh`, `_watchdog`.
 
 MCP tools (`mcp_server.py`): `get_status`, `get_lan_inventory`, `check_lan_hostname`,
@@ -55,7 +56,7 @@ MCP tools (`mcp_server.py`): `get_status`, `get_lan_inventory`, `check_lan_hostn
 `apply_change` only when `chat_can_apply` is true. There is no confirm tool (rule 4a).
 
 State markers in `state_dir`, named throughout the rules below: `init-pending`, `init-confirmed`,
-`off-pending`, `active-paths.json`, `learned.json`, `.lock`.
+`off-pending`, `reset-pending`, `active-paths.json`, `learned.json`, `.lock`.
 
 ## Commands
 ```
@@ -304,6 +305,22 @@ working remotely over the WAN port.
    `settings_view()`), the pages never say the firewall is off, never say settings are in force,
    and never list admin access from the internet side from the last confirmed record: they say
    "cannot say" and show the "Switch-on" item. A gateway that is simply off still says so.
+
+### Added for fw-agent reset
+43. **A reset is switch-off first, then deletion, and only a person at the command line starts it**
+   (owner's decision of 3 Dec 2026). `Engine.reset()` holds the lock throughout: the ordinary
+   switch-off steps, then `reset-pending` (fsynced, carrying where the generated files live), then
+   the deletions with settings first, then the marker's removal. A failed switch-off deletes
+   nothing. While `reset-pending` exists, `init` and `apply` refuse and status says so; only
+   `fw-agent reset` finishes it, and the recovery loop and boot leave it alone. There is no reset
+   tool in chat, no password-free sudo entry for it, and no flag that skips typing the word. It
+   keeps `config.yaml`, the API key, the certificate and the lease list. Before anything changes
+   it refuses a records folder that holds any of those (as written or through a link), or
+   anything this program did not put there (`engine.RECORDS`): add new record files to that
+   list. Links are removed, never followed. The DNS and DHCP service is stopped, set not to start at
+   boot, and seen to be so before its settings file is deleted: without that file it would start
+   with defaults that answer on every network port. The `proposals` and `backups` folders are
+   emptied, never removed, because running programs write into them.
 
 ## Conventions
 - Python 3.11+, standard library first. Runtime deps are only PyYAML (+ optional `anthropic`, `mcp`).

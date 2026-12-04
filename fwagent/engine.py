@@ -21,6 +21,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import ssl
 import subprocess
 import sys
@@ -46,6 +47,10 @@ OPEN_STATES = ("applying", "pending_confirm")
 NEEDS_REPAIR = "needs_repair"
 # State file: where the rules file and dnsmasq file of the switched-on firewall live.
 ACTIVE_PATHS = "active-paths.json"
+RESET_PENDING = "reset-pending"  # a `fw-agent reset` that has started deleting and not finished
+# Everything this program keeps in its records folder. A reset refuses a folder holding anything else.
+RECORDS = (".lock", "policy.json", "history.jsonl", "learned.json", ACTIVE_PATHS, "init-pending",
+           "init-confirmed", "off-pending", RESET_PENDING, "proposals", "backups")
 REFRESH_WINDOW = timedelta(hours=2)  # the hourly refresh keeps addresses answered this recently
 SBIN_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 DNSMASQ_SKIP = ".dpkg-dist,.dpkg-old,.dpkg-new"  # same exclusions as Debian's dnsmasq service
@@ -127,6 +132,14 @@ def _narrows(before: Policy, after: Policy) -> bool:
         if new is None or not new.enabled or _comparable(asdict(new)) != _comparable(asdict(r)):
             return True
     return False
+
+
+def _delete(entry: Path) -> None:
+    """Delete a file, a link (never what it points at) or a whole folder."""
+    if entry.is_dir() and not entry.is_symlink():
+        shutil.rmtree(entry)
+    else:
+        entry.unlink(missing_ok=True)
 
 
 class Engine:
@@ -870,6 +883,7 @@ class Engine:
                 self._require_chat_permission()
             self._recover_expired_locked()
             self._refuse_if_broken()
+            self._refuse_if_reset_unfinished()
             if self._init_marker() is not None:
                 raise EngineError("the first activation is still waiting for confirmation; finish `fw-agent init` first")
             if self._off_pending() and not self.sys.dry_run:
@@ -1428,6 +1442,7 @@ class Engine:
         marker or live state changes."""
         with self._lock():
             self._refuse_if_broken()
+            self._refuse_if_reset_unfinished()
             if self.pending_change():
                 raise EngineError("a change is waiting for confirmation; finish that first")
             if self._init_marker() is not None:
@@ -1528,19 +1543,24 @@ class Engine:
            stays, status reports the unfinished switch-off, and `fw-agent off`, the recovery loop
            or the next boot finishes it."""
         with self._lock():
-            if self.pending_change() or self._init_marker() is not None:
-                raise EngineError("a change is waiting for confirmation; finish that first")
-            try:
-                self._forwarding(False)
-            except EngineError as e:
-                raise EngineError(f"could not stop routing, so the firewall was left ON: {e}") from e
-            atomic_write(self.store.dir / "off-pending", now_iso())
-            try:
-                self._finish_off_locked(routing_stopped=True)
-            except EngineError as e:
-                raise EngineError(f"routing is stopped, but the switch-off is NOT finished: {e}. "
-                                  "This machine may still be filtering its own incoming traffic. "
-                                  "Run `fw-agent off` again.") from e
+            self._switch_off_locked()
+
+    def _switch_off_locked(self, again: str = "fw-agent off") -> None:
+        """The switch-off itself; see `switch_off`. Safe to repeat on a gateway that is already
+        off. `again` is the command the person is told to run if it cannot finish."""
+        if self.pending_change() or self._init_marker() is not None:
+            raise EngineError("a change is waiting for confirmation; finish that first")
+        try:
+            self._forwarding(False)
+        except EngineError as e:
+            raise EngineError(f"could not stop routing, so the firewall was left ON: {e}") from e
+        atomic_write(self.store.dir / "off-pending", now_iso())
+        try:
+            self._finish_off_locked(routing_stopped=True)
+        except EngineError as e:
+            raise EngineError(f"routing is stopped, but the switch-off is NOT finished: {e}. "
+                              "This machine may still be filtering its own incoming traffic. "
+                              f"Run `{again}` again.") from e
 
     def _finish_off_locked(self, routing_stopped: bool = False) -> None:
         """Carry a recorded switch-off through to the end. Safe to repeat: `off-pending` is
@@ -1562,6 +1582,150 @@ class Engine:
         """True while a recorded switch-off has not been carried through. Reading this never
         changes anything: only `_finish_off_locked` (under the lock) clears the marker."""
         return self._off_pending()
+
+    # ------------------------------------------------------------ reset
+    def reset(self) -> None:
+        """`fw-agent reset`: switch off, then delete everything this program has recorded, so the
+        gateway is as a new install leaves it. Only a person at the command line starts this.
+
+        1. Refuse while a change or a switch-on waits for its answer, and refuse a records folder
+           that also holds something the reset promises to keep. Nothing has happened yet.
+        2. The ordinary switch-off: routing stopped and verified, the gateway marked off, the
+           rules removed and verified. If that fails, nothing is deleted.
+        3. The reset is recorded (`reset-pending`, fsynced), with the locations of the generated
+           files, before anything is deleted. While it exists `init` and `apply` refuse, so a
+           half-deleted set of rules can never be switched on. Only running this again clears it:
+           the recovery loop and boot leave it alone.
+        4. The deletions, settings first. The DNS and DHCP service is stopped, set not to start
+           at boot, and seen to be so, before its settings file goes: without that file it would
+           start with defaults that answer on every network port.
+        5. The marker is removed.
+
+        The lock is held throughout, so the status page, the hourly upkeep and a connected
+        assistant cannot write records in the middle. `config.yaml`, the status page's
+        certificate and the lease list are not touched."""
+        with self._lock():
+            if self.pending_change() or self._init_marker() is not None:
+                raise EngineError("a change is waiting for confirmation; finish that first")
+            self._refuse_if_reset_would_delete_kept_files()
+            paths = self._reset_paths()
+            self._switch_off_locked(again="fw-agent reset")
+            try:
+                atomic_write(self.store.dir / RESET_PENDING, json.dumps(
+                    {"at": now_iso(), "nft": str(paths["nft"]), "dnsmasq": str(paths["dnsmasq"])}))
+                self._finish_reset_locked(paths)
+            except OSError as e:
+                where = f" {e.filename}" if e.filename else ""
+                raise EngineError(f"the reset could not finish{where}: {e.strerror or e}. The firewall is off. "
+                                  "Run `fw-agent reset` again to finish.") from e
+
+    def reset_unfinished(self) -> bool:
+        """True while a recorded reset has not been carried through. Reading this changes nothing."""
+        return (self.store.dir / RESET_PENDING).exists()
+
+    def _refuse_if_reset_unfinished(self) -> None:
+        if self.reset_unfinished():
+            raise EngineError("a reset of this gateway was not finished; run `fw-agent reset` again to finish it")
+
+    def _refuse_if_reset_would_delete_kept_files(self) -> None:
+        """The reset empties the records folder. Refuse if settings someone pointed there (an
+        unusual `paths:` section) would go with it."""
+        state = self.store.dir
+        kept = [self.config.tls_cert_path, self.config.tls_key_path, self.lease_file]
+        if self.config_path:
+            kept += [self.config_path, Path(self.config_path).with_name("env")]
+        for path in kept:
+            # As written and as it resolves: a link inside the folder leads out of it, and
+            # deleting the link would lose the file's address just the same.
+            written = Path(os.path.abspath(path)).parents
+            if Path(os.path.abspath(state)) in written or state.resolve() in Path(path).resolve().parents:
+                raise EngineError(f"{path} is inside the records folder {state}, which a reset empties. "
+                                  "Nothing was changed. Move it elsewhere (see `paths:` in config.yaml) first.")
+        strangers = sorted(e.name for e in state.iterdir() if not self._ours(e.name))
+        if strangers:
+            raise EngineError(f"the records folder {state} holds things this program did not put there "
+                              f"({', '.join(strangers)}), and a reset empties the folder. Nothing was changed. "
+                              "Move them elsewhere, or give this program a folder of its own "
+                              "(`paths: state_dir` in config.yaml), first.")
+
+    def _ours(self, name: str) -> bool:
+        """Is this entry of the records folder one of this program's own? A dry run also keeps
+        its generated files and its copy of the DNS log there."""
+        own = set(RECORDS)
+        state = self.store.dir
+        nft = Path(self.config.nft_path)
+        for path in (nft, nft.with_name(nft.name + ".new"), nft.with_name(".dnsmasq-staged.conf"),
+                     self.config.dnsmasq_path, self.dns_log):
+            try:
+                own.add(Path(os.path.abspath(path)).relative_to(os.path.abspath(state)).parts[0])
+            except (ValueError, IndexError):
+                pass  # the usual case: it lives somewhere else
+        log = Path(self.dns_log).name
+        return (name in own or name.startswith(log + ".") and log in own
+                or any(name.startswith(f".{known}.tmp") for known in own))  # a write that was cut off
+
+    def _reset_paths(self) -> dict[str, Path]:
+        """Where the generated files are: as an unfinished reset recorded them, else as recorded
+        at switch-on, else where config.yaml says."""
+        try:
+            raw = json.loads((self.store.dir / RESET_PENDING).read_text())
+            return {"nft": Path(raw["nft"]), "dnsmasq": Path(raw["dnsmasq"])}
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        return self._confirmed_paths() or {"nft": Path(self.config.nft_path), "dnsmasq": Path(self.config.dnsmasq_path)}
+
+    def _dns_service_problem(self) -> str | None:
+        """Why the DNS and DHCP service cannot be counted as off, or None when it is stopped and
+        will not start at boot. No answer is a problem too. A dry run asks nothing."""
+        if self.sys.dry_run:
+            return None
+        ask = lambda what: self.sys.run(["systemctl", what, "dnsmasq"], check=False, mutating=False).strip()  # noqa: E731
+        active, enabled = ask("is-active"), ask("is-enabled")
+        if active not in ("inactive", "failed"):
+            return f"it is still running, or that could not be checked (systemctl is-active: {active or 'no answer'})"
+        if enabled not in ("disabled", "masked", "not-found"):
+            return (f"it is still set to start at boot, or that could not be checked (systemctl is-enabled: "
+                    f"{enabled or 'no answer'}). If it cannot be disabled, run `systemctl mask dnsmasq`, run the reset "
+                    "again, and run `systemctl unmask dnsmasq` before `fw-agent init`")
+        return None
+
+    def _finish_reset_locked(self, paths: dict[str, Path]) -> None:
+        """The deletions of a recorded reset. Safe to repeat: the marker goes last."""
+        state = self.store.dir
+        (state / "policy.json").unlink(missing_ok=True)  # the settings first
+        fsync_dir(state)
+        self.sys.run(["systemctl", "disable", "--now", "dnsmasq"], check=False)
+        problem = self._dns_service_problem()
+        if problem:
+            raise EngineError(f"the DNS and DHCP service could not be switched off: {problem}. Its settings were "
+                              "left in place. The firewall is off. Run `fw-agent reset` again to finish.")
+        nft = paths["nft"]
+        for f in (nft, paths["dnsmasq"], nft.with_name(nft.name + ".new"), nft.with_name(".dnsmasq-staged.conf")):
+            f.unlink(missing_ok=True)
+        # The two folders themselves stay (running programs write into them), as does the lock.
+        for folder in (state / "proposals", state / "backups"):
+            if folder.is_symlink() or (folder.exists() and not folder.is_dir()):
+                folder.unlink()  # a link is removed, never followed: what it points at is not ours
+            folder.mkdir(exist_ok=True)
+            for entry in folder.iterdir():
+                _delete(entry)
+        for entry in state.iterdir():
+            if entry.name in (".lock", RESET_PENDING):
+                continue
+            if entry.name in ("proposals", "backups") and not entry.is_symlink():
+                continue
+            _delete(entry)
+        (state / "proposals").mkdir(exist_ok=True)
+        (state / "backups").mkdir(exist_ok=True)
+        log = Path(self.dns_log)
+        if not (self.sys.dry_run and log == Engine.dns_log):  # a dry run never touches the real log
+            if log.exists():
+                os.truncate(log, 0)  # in place: its owner and permissions stay
+            if log.parent.is_dir():
+                for old in log.parent.glob(log.name + ".*"):
+                    old.unlink(missing_ok=True)
+        (state / RESET_PENDING).unlink(missing_ok=True)
+        fsync_dir(state)
 
     # ------------------------------------------------------------ learned addresses
     def refresh_sets(self) -> int:
@@ -1749,6 +1913,7 @@ class Engine:
             "needs_repair": self.needs_repair(),
             "activated": self.is_activated(),
             "off_unfinished": self.off_unfinished(),
+            "reset_unfinished": self.reset_unfinished(),
             "init_pending": self._init_marker() is not None,
             "wan_admin": self._wan_admin_status(),
             "page": {"scheme": self.page_scheme(),

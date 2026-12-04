@@ -178,6 +178,7 @@ fw-agent show-config     # the generated nftables + dnsmasq config
 fw-agent --dry-run "..." # try a command on a throwaway copy; nothing on the system changes
 fw-agent repair          # only if told to: re-applies the rules after a rollback that hit an error
 fw-agent off             # switch the firewall and routing off (LAN loses internet access)
+fw-agent reset           # switch off and delete all rules, records and history (see "Starting over")
 ```
 
 ### From an MCP chat client
@@ -301,6 +302,27 @@ rm -f /etc/dnsmasq.d/fwagent.conf /etc/systemd/system/fwagent-* /usr/local/bin/f
 rm -rf /opt/fwagent /etc/fwagent /var/lib/fwagent
 systemctl unmask nftables; systemctl daemon-reload
 ```
+
+### Starting over
+`sudo fw-agent reset` puts the gateway back to how a new install leaves it. It asks you to type the
+word `reset` first, and there is no way to skip that question.
+
+It switches the firewall off (the same steps as `fw-agent off`), then deletes:
+- all allow rules, DHCP reservations, local DNS names and port forwards;
+- the history of changes, the backups and any waiting proposals;
+- the DNS lookup log.
+
+It keeps `config.yaml`, the status page's certificate and password, and the API key. The DHCP
+lease list is not touched.
+
+Afterwards the firewall is off and the DNS and DHCP service is stopped, so LAN devices get no
+internet access and no addresses until you run `sudo fw-agent init`. This cannot be undone.
+
+It refuses while a change or a switch-on is waiting for confirmation, and when the records folder
+(`/var/lib/fwagent`) holds files Agentic Router did not put there. If it is cut short (a power
+cut, say), the gateway stays off, `fw-agent status` says the reset was not finished, and
+`fw-agent init` refuses until you run `sudo fw-agent reset` again. An assistant cannot run it:
+there is no chat tool for it, and it needs your sudo password.
 
 ## Tests
 `pip install pytest && python -m pytest -q`

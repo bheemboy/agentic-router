@@ -32,10 +32,10 @@ from .policy import PolicyError, Store
 
 COMMANDS = {"do", "status", "rules", "history", "undo", "init", "off", "web", "mcp", "hash-password",
             "_watchdog", "confirm", "show-config", "approve", "proposals", "discard", "boot", "repair",
-            "refresh"}
+            "refresh", "reset"}
 # Commands that may first clean up an expired, unconfirmed change.
 RECOVER_FIRST = {"do", "status", "rules", "history", "undo", "init", "confirm", "approve", "proposals",
-                 "repair", "refresh", "off"}
+                 "repair", "refresh", "off", "reset"}
 EXIT_NOT_CONFIGURED = 78  # the status-page service does not restart on this
 
 
@@ -61,6 +61,8 @@ def make_engine(args) -> Engine:
         config.state_dir = Path(bound)
     engine = Engine(config, store=Store(config.state_dir), system=System(dry_run=args.dry_run), config_path=cfg_path)
     engine._state_dir_override = bool(bound)
+    if args.dry_run:
+        engine.dns_log = Path(config.state_dir) / "fwagent-dns.log"  # `reset` empties the log: never the real one
     return engine
 
 
@@ -171,7 +173,9 @@ def cmd_status(engine: Engine, as_json: bool) -> int:
         return 0
     print(f"WAN {st['wan']['name']}: {st['wan']['state']} {' '.join(st['wan']['addresses'])}")
     print(f"LAN {st['lan']['name']}: {st['lan']['state']} {st['lan_address']}  ({st['devices_seen']} devices with leases)")
-    if st["off_unfinished"]:
+    if st["reset_unfinished"]:
+        print("!! Reset NOT finished: the firewall is off, and some of its records are deleted. Run: fw-agent reset\n")
+    elif st["off_unfinished"]:
         print("!! Switch-off NOT finished: routing is stopped, but the firewall rules may still be loaded. Run: fw-agent off\n")
     elif not st["activated"]:
         print("The firewall is OFF (not switched on yet). Run: fw-agent init\n")
@@ -347,6 +351,33 @@ def cmd_init(engine: Engine, args) -> int:
     return 1
 
 
+RESET_WARNING = """\
+This switches the firewall off and deletes everything Agentic Router has recorded on this gateway:
+  - all allow rules, DHCP reservations, local DNS names and port forwards
+  - the history of changes, backups and waiting proposals
+  - the DNS lookup log
+LAN devices lose internet access, and get no addresses from this gateway until it is switched on again.
+Kept: config.yaml, the status page's certificate and password, the API key. This cannot be undone."""
+
+
+def cmd_reset(engine: Engine) -> int:
+    """Put the gateway back to how a new install leaves it. Always asks; there is no way to skip it."""
+    if engine.pending_change() or engine._init_marker() is not None:
+        # Said before the question, so nobody types the word only to be turned away.
+        print("A change is waiting for confirmation; finish that first. Nothing was changed.")
+        return 1
+    print(RESET_WARNING)
+    if not ask_word("Reset this gateway?", "reset"):
+        print("Nothing was changed.")
+        return 1
+    engine.reset()
+    if engine.sys.dry_run:
+        print("Dry run: the reset was rehearsed on a throwaway copy; nothing on this gateway was changed.")
+    else:
+        print("Reset: the firewall is off and its records are deleted. Switch it on with: fw-agent init")
+    return 0
+
+
 def cmd_boot(args) -> int:
     """Boot service. The unit has already loaded the rules file directly (ExecStartPre), so even
     if this fails the gateway is not left without rules."""
@@ -403,6 +434,7 @@ def build_parser() -> argparse.ArgumentParser:
     i = sub.add_parser("init", help="switch the firewall on, or reload it after editing config.yaml")
     i.add_argument("--force", action="store_true", help="skip the check that you are connected from the LAN side")
     sub.add_parser("off", help="switch the firewall and routing off")
+    sub.add_parser("reset", help="switch off and delete all rules, records and history (as newly installed)")
     sub.add_parser("boot", help="(boot service) drop unconfirmed changes, load the rules")
     sub.add_parser("refresh", help="(hourly timer) keep recently used addresses, prune old files")
     sub.add_parser("web")
@@ -519,6 +551,8 @@ def main(argv: list[str] | None = None) -> int:
             engine.switch_off()
             print("Off: routing is stopped and the rules are removed. Switch it on again with: fw-agent init")
             return 0
+        if args.cmd == "reset":
+            return cmd_reset(engine)
         if args.cmd == "refresh":
             n = engine.refresh_sets()
             print(f"{n} recently used addresses kept.")

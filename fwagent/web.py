@@ -204,7 +204,9 @@ def _needs_a_person(st: dict) -> str:
     if init_pending:
         add(f'{escape(INIT_WAITING)} What this page shows may not match what is running until it is confirmed or undone.',
             "warn", "Switch-on")
-    if st.get("off_unfinished"):
+    if st.get("reset_unfinished"):
+        add('<b>Reset not finished.</b> The firewall is off and some of its records are deleted. Run <span class="mono">fw-agent reset</span> on the gateway again.', "no", "Reset")
+    elif st.get("off_unfinished"):
         add('<b>Switch-off not finished.</b> Routing is stopped, but the firewall rules may still be loaded on this machine. Run <span class="mono">fw-agent off</span> on the gateway again.', "no", "Off")
     elif not st.get("activated", True):
         if not init_pending:  # a pending first switch-on is not "off": its row above says why
