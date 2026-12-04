@@ -1631,7 +1631,7 @@ class Engine:
         """The reset empties the records folder. Refuse if settings someone pointed there (an
         unusual `paths:` section) would go with it."""
         state = self.store.dir
-        kept = [self.config.tls_cert_path, self.config.tls_key_path, self.lease_file]
+        kept = [self.config.tls_cert_path, self.config.tls_key_path, self.lease_file, self.config.sets_dir]
         if self.config_path:
             kept += [self.config_path, Path(self.config_path).with_name("env")]
         for path in kept:

@@ -37,3 +37,10 @@ allow_quic: false              # let web rules also use QUIC (UDP 443)
 # "fw-agent approve <id>". Set this to true to let the chat assistant apply a change after you
 # say yes in the chat; it relies on the chat client really asking you first.
 chat_can_apply: false
+# Saved rule sets can be switched from the status page by anyone who has its password. Leave
+# this off unless you want that: a switch takes effect at once, with no one at the command line.
+# status_page_can_switch_sets: false
+
+# Where things live. The defaults are right for a normal install.
+# paths:
+#   sets_dir: /var/lib/fwagent-sets   # saved rule sets, one file each (keep it outside state_dir)

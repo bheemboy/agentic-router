@@ -52,6 +52,14 @@ def make_engine(args) -> Engine:
                     shutil.copy2(real_state / name, sandbox / name)
             except PermissionError:
                 pass
+        # The saved rule sets get a copy of their own, outside the sandbox state folder (which a
+        # reset empties), so a dry run can save and delete sets without touching the real ones.
+        sets_copy = Path(tempfile.mkdtemp(prefix="fwagent-dryrun-sets-"))
+        try:
+            shutil.copytree(Path(config.sets_dir), sets_copy, dirs_exist_ok=True)
+        except (PermissionError, FileNotFoundError):
+            pass
+        config.sets_dir = sets_copy
         config.state_dir = sandbox
         config.nft_path = sandbox / "fwagent.nft"
         config.dnsmasq_path = sandbox / "dnsmasq.d" / "fwagent.conf"

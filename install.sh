@@ -44,8 +44,8 @@ cp -r "$SRC" /opt/fwagent/src
 install -m 0755 "$SRC/deploy/fw-agent-wrapper.sh" /usr/local/bin/fw-agent
 
 echo "==> Config in /etc/fwagent"
-mkdir -p /etc/fwagent /var/lib/fwagent
-chmod 700 /etc/fwagent /var/lib/fwagent
+mkdir -p /etc/fwagent /var/lib/fwagent /var/lib/fwagent-sets
+chmod 700 /etc/fwagent /var/lib/fwagent /var/lib/fwagent-sets
 if [ ! -f /etc/fwagent/config.yaml ]; then
   install -m 0600 "$SRC/config.example.yaml" /etc/fwagent/config.yaml
   echo "    Created /etc/fwagent/config.yaml: edit it before 'fw-agent init'."

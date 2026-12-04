@@ -48,6 +48,8 @@ class Config:
     tls_key_path: Path = Path("/etc/fwagent/tls/key.pem")
     allow_quic: bool = False
     chat_can_apply: bool = False  # True lets the chat (MCP) client apply without web/CLI approval
+    status_page_can_switch_sets: bool = False  # True lets the status page switch between saved rule sets
+    sets_dir: Path = Path("/var/lib/fwagent-sets")
     wan_sources: list[str] | None = None  # who may reach SSH on the WAN port; None = nobody
     wan_status_page: bool = False  # the view-only status page is reachable from the WAN port
 
@@ -213,6 +215,8 @@ def parse_config(raw: dict) -> Config:
         tls_key_path=Path(paths.get("tls_key", "/etc/fwagent/tls/key.pem")),
         allow_quic=_bool(raw, "allow_quic", False),
         chat_can_apply=_bool(raw, "chat_can_apply", False),
+        status_page_can_switch_sets=_bool(raw, "status_page_can_switch_sets", False),
+        sets_dir=Path(paths.get("sets_dir", "/var/lib/fwagent-sets")),
         wan_sources=wan_sources,
         wan_status_page=wan_status_page,
     )
