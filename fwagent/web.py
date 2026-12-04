@@ -87,7 +87,7 @@ button:focus-visible,select:focus-visible{outline:2px solid #0F766E;outline-offs
 button:disabled{cursor:wait;opacity:.6}
 .rs-ask button[type=submit]{background:#0F766E;border-color:#0F766E;color:#fff}
 .rs-ask button[type=submit]:hover{background:#115E59}
-.rs-line{font-size:12px;color:#4B5563;margin:0 0 4px}.pv td{font-weight:600}
+.rs-line{font-size:12px;color:#4B5563;margin:0 0 4px -8px;padding:2px 8px;border-radius:6px;width:fit-content;transition:background-color 1.2s ease,color 1.2s ease}.rs-flash{background:#E6F4F1;color:#0F5F58;font-weight:600;transition:none}.rs-working{display:flex;align-items:center;gap:8px;color:#4B5563}.rs-spin{width:14px;height:14px;border:2px solid #D1D5DB;border-top-color:#0F766E;border-radius:50%;animation:rs-spin .8s linear infinite}@keyframes rs-spin{to{transform:rotate(360deg)}}.pv td{font-weight:600}
 .rs-ask{margin:8px 0}.rs-ask .note{margin:0}.rs-buttons{margin-top:8px;display:flex;gap:8px}
 .done{margin:8px 0;padding:10px 14px;border-radius:10px;color:#0F5F58;background:#E6F4F1}
 """
@@ -382,11 +382,12 @@ document.getElementById('rs-live').hidden=pv;
 each('.rs-set',function(x){x.hidden=!pv||x.getAttribute('data-set')!==v;});
 var now=document.getElementById('rs-now'),stays=document.getElementById('rs-stays');
 var can=false;each('.rs-ask',function(x){if(x.getAttribute('data-set')===v)can=true;});
-var res=document.getElementById('rs-result');if(res)res.hidden=pv;if(now)now.hidden=pv;if(stays)stays.hidden=!pv;go.hidden=!pv||!can;hideAsks();}
+if(now)now.hidden=pv;if(stays)stays.hidden=!pv;go.hidden=!pv||!can;hideAsks();}
 sel.addEventListener('change',show);
 go.addEventListener('click',function(){hideAsks();each('.rs-ask',function(x){if(x.getAttribute('data-set')===sel.value)x.hidden=false;});});
 each('.rs-cancel',function(b){b.addEventListener('click',hideAsks);});
-each('.rs-ask',function(x){x.addEventListener('submit',function(){each('.rs-ask button',function(b){b.disabled=true;});});});
+each('.rs-ask',function(x){x.addEventListener('submit',function(){each('.rs-ask button',function(b){b.disabled=true;});x.querySelector('.note').hidden=true;x.querySelector('.rs-working').hidden=false;sel.disabled=true;go.hidden=true;});});
+var fl=document.querySelector('.rs-flash');if(fl){setTimeout(function(){fl.classList.remove('rs-flash');},2500);if(location.search.indexOf('switched=')>=0&&history.replaceState)history.replaceState(null,'',location.pathname);}
 show();})();"""
 
 
@@ -397,12 +398,13 @@ def _switch_card(live_table: str, switch: dict, protecting: bool, init_pending: 
     if blocked is None and (not protecting or init_pending):  # rule 42: never state what it can't know
         blocked = "The firewall is not protecting right now."
     notes = ""
-    if switch.get("result"):
-        notes += f'<div class="done" id="rs-result">{escape(str(switch["result"]))}</div>'
+    result = switch.get("result")  # the name of the set just switched to
     if switch.get("error"):
         notes += f'<div class="banner" {RED}>{escape(str(switch["error"]))}</div>'
     head = '<div class="head rs-head"><h2>Allowed out to the internet</h2>'
     if blocked:
+        if result:
+            notes = f'<div class="done">{escape(str(result))} is active.</div>' + notes
         return (f'<section class="card">{head}</div><div class="rs-line">{escape(str(blocked))}</div>{notes}'
                 f'<div id="rs-live">{live_table}</div></section>')
     sets = switch.get("sets") or []
@@ -433,12 +435,13 @@ def _switch_card(live_table: str, switch: dict, protecting: bool, init_pending: 
         forms += (f'<form method="post" action="{SWITCH_PATH}" class="rs-ask" data-set="{sid}" hidden>'
                   f'<div class="note">Make <b>{name}</b> active on {host}?<div class="rs-buttons">'
                   f'<button type="submit">Apply {name}</button><button type="button" class="rs-cancel">Cancel</button>'
-                  f'</div></div>{hidden}</form>')
+                  f'</div></div><div class="rs-working" hidden>Switching to <b>{name}</b>&hellip; '
+                  f'this takes a few seconds.<span class="rs-spin"></span></div>{hidden}</form>')
     controls = (f'<template id="rs-tpl"><div class="rs-controls"><label for="rs" class="sub">Rule set</label>'
                 f'<select id="rs" data-current="{escape(current or "")}">{options}</select>'
                 f'<button type="button" id="rs-go" hidden>Apply</button></div></template>')
     return (f'<section class="card">{head}<div id="rs-slot"></div>{controls}</div>'
-            f'<div class="rs-line" id="rs-now">{escape(now_line)}</div>'
+            f'<div class="rs-line{" rs-flash" if result else ""}" id="rs-now">{escape(now_line)}</div>'
             f'<div class="rs-line" id="rs-stays" hidden>{escape(stays_line)}</div>'
             f'<div class="rs-line" id="rs-noscript">{escape(NEEDS_SCRIPT)}</div>{notes}'
             f'<div id="rs-flow"></div><template id="rs-forms">{forms}</template>'
@@ -853,14 +856,14 @@ class Handler(BaseHTTPRequestHandler):
         return view
 
     def _switched_message(self, query: str) -> str | None:
-        """"<name> is active." for /firewall?switched=<id>, when that id is a kept switch."""
+        """The set's name for /firewall?switched=<id>, when that id is a kept switch."""
         ids = parse_qs(query).get("switched") or []
         if len(ids) != 1 or not re.fullmatch(r"[a-f0-9]{8,32}", ids[0]):
             return None
         e = self.engine._entry(ids[0])
         if (e and e.get("status") == "confirmed" and e.get("applied_origin") == "page"
                 and e.get("kind") == "switch" and isinstance(e.get("set_name"), str)):
-            return f"{e['set_name']} is active."
+            return e["set_name"]
         return None
 
     def _firewall(self, result: str | None = None, error: str | None = None, code: int = 200) -> None:

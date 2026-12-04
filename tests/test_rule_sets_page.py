@@ -48,6 +48,9 @@ class Forms(HTMLParser):
             self._cur = None
 
 
+
+FLASH_LINE = '<div class="rs-line rs-flash" id="rs-now">{}</div>'
+
 def forms(body):
     p = Forms()
     p.feed(body)
@@ -215,7 +218,9 @@ def test_post_switches_and_the_page_says_so(srv):
     assert rule_ids(srv.eng) == sorted(["cid-services", "windows-update", "powershell", "time-sync"])
     assert last["status"] == "confirmed" and last["approved_by"] == "status page from 127.0.0.1"
     status, body, _ = srv.get(r.getheader("Location"))
-    assert status == 200 and "FR 1.4 Hub Rules is active." in body and "FR 1.4 Hub Rules is in force." in body
+    # one status line, highlighted briefly; no separate "is active" banner
+    assert status == 200 and FLASH_LINE.format("FR 1.4 Hub Rules is in force.") in body
+    assert " is active." not in body
     # the Activity page says who switched it
     status, body, _ = srv.get("/activity/changes")
     assert "Switched to FR 1.4 Hub Rules" in body and "status page from 127.0.0.1" in body
@@ -226,7 +231,7 @@ def test_switched_message_only_for_a_confirmed_switch(srv):
     save_id = srv.eng.store.history()[-1]["id"]
     for q in (save_id, "0123456789ab", "<b>x</b>", ""):
         status, body, _ = srv.get(f"/firewall?switched={q}")
-        assert status == 200 and " is active." not in body
+        assert status == 200 and "rs-line rs-flash" not in body
 
 
 def test_post_refused_without_origin_or_with_a_foreign_origin(srv):
@@ -445,7 +450,15 @@ def test_the_switched_message_names_the_set(srv):
     assert last["kind"] == "switch" and last["set_name"] == "Alpha"
     srv.eng.store.update_history(last["id"], summary="something else")
     status, body, _ = srv.get(r.getheader("Location"))
-    assert "Alpha is active." in body
+    assert FLASH_LINE.format("Alpha is in force.") in body
+
+
+def test_confirming_replaces_the_question_with_a_working_line(srv):
+    saved(srv.eng, "a-set", "Alpha", [CID])
+    status, body, _ = srv.get("/firewall")
+    # each set's question carries its own "Switching to" line, shown by the script on submit
+    assert '<div class="rs-working" hidden>Switching to <b>Alpha</b>' in body
+    assert "this takes a few seconds." in body
 
 
 def test_refusals_and_problem_pages_say_rule_sets_can_be_switched(srv, monkeypatch):
