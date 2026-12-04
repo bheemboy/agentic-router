@@ -1,8 +1,11 @@
 """View-only status page. Shows what the firewall enforces, in plain English.
 
-Nothing on this page can change anything: it answers GET only and has no forms. Changes are made
-by an agent in chat or with the CLI. It listens on the LAN port, and on the WAN port too when the
-admin sets admin.wan_status_page (each listener is tied to its own network port).
+Nothing on this page can change anything, with one exception: while the admin sets
+status_page_can_switch_sets, the Firewall page can switch the allow rules to a saved rule set, through
+exactly one POST address guarded by a page token and an origin check. Everything else answers GET
+only. Other changes are made by an agent in chat or with the CLI. It listens on the LAN port, and on
+the WAN port too when the admin sets admin.wan_status_page (each listener is tied to its own network
+port).
 """
 from __future__ import annotations
 
@@ -21,9 +24,10 @@ import time
 from datetime import datetime
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, parse_qsl, urlparse
 
-from .engine import Engine, EngineError
+from . import rulesets
+from .engine import NEEDS_REPAIR, Engine, EngineError
 from .lan_view import render_network, render_queries
 from .policy import PolicyError
 from .services import domain_reason
@@ -75,6 +79,13 @@ table{width:100%;border-collapse:collapse;font-size:13px}th{text-align:left;font
 td,th{padding:9px 12px 9px 0;border-top:1px solid #F0F1F3}
 pre{margin:0;padding:12px;border-radius:8px;background:#111827;color:#E5E7EB;font-size:12px;overflow-x:auto}
 .banner{padding:12px 16px;border-radius:10px;background:#FEF9C3;color:#854D0E}
+[hidden]{display:none!important}
+.rs-head{flex-wrap:wrap;gap:12px}.rs-controls{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.rs-controls select{min-width:220px}
+button,select{font:inherit;padding:4px 10px;border:1px solid #D1D5DB;border-radius:8px;background:#fff;color:#111827}
+.rs-line{font-size:12px;color:#4B5563;margin:0 0 4px}.pv td{font-weight:600}
+.rs-ask{margin:8px 0}.rs-ask .note{margin:0}.rs-buttons{margin-top:8px;display:flex;gap:8px}
+.done{margin:8px 0;padding:10px 14px;border-radius:10px;color:#0F5F58;background:#E6F4F1}
 """
 
 SHIELD = '<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#0F766E" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/><path d="M9 12l2 2 4-4"/></svg>'
@@ -134,14 +145,18 @@ def render_activity_changes(history: list[dict]) -> str:
     rows = ""
     for e in history:
         diff = "<br>".join(escape(str(d)) for d in e.get("diff", []))
+        # A rule-set switch from the status page says where it came from ("status page from <address>").
+        via = (e.get("approved_by") if e.get("applied_origin") == "page" else None) or e.get("via") or ""
         rows += (f'<tr><td>{_when(e.get("time"))}</td><td>"{escape(str(e.get("command") or e.get("summary", "")))}"'
                  f'<div class="sub" style="white-space:pre-wrap">{diff}</div></td>'
-                 f'<td>{escape(str(e.get("status") or "").replace("_", " "))}</td><td>{escape(str(e.get("via") or ""))}</td></tr>')
+                 f'<td>{escape(str(e.get("status") or "").replace("_", " "))}</td><td>{escape(str(via))}</td></tr>')
     return f'<section class="card"><div class="head"><h2>Change history</h2></div><table><tr><th>When</th><th>Change</th><th>Status</th><th>Via</th></tr>{rows}</table></section>'
 
 
-def page(title: str, active: str, body: str, refresh: bool = False, script: str = "", state: str | None = None) -> str:
-    """`script` is trusted code written in this file only; it runs under a per-response nonce."""
+def page(title: str, active: str, body: str, refresh: bool = False, script: str = "", state: str | None = None,
+         switching: bool = False) -> str:
+    """`script` is trusted code written in this file only; it runs under a per-response nonce.
+    `switching` says the Firewall page may switch rule sets (status_page_can_switch_sets)."""
     nav = "".join(
         f'<a href="{href}" class="{"on" if key == active else ""}">{label}<small>{hint}</small></a>'
         for key, href, label, hint in MENU
@@ -153,7 +168,7 @@ def page(title: str, active: str, body: str, refresh: bool = False, script: str 
     pill = f'<span class="pill {cls}">{text}</span>' if text else ""
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 {meta}<title>{escape(title)} · Agentic Router · {host}</title><style>{CSS}</style></head><body>
-<header>{SHIELD}<span class="brand">Agentic Router</span><span class="host mono">{host}</span><span style="flex:1"></span>{pill}<span class="sub">View only</span></header>
+<header>{SHIELD}<span class="brand">Agentic Router</span><span class="host mono">{host}</span><span style="flex:1"></span>{pill}<span class="sub">{"View only, except rule sets" if switching else "View only"}</span></header>
 <div class="wrap"><nav aria-label="Sections">{nav}
 </nav>
 <main>{body}</main></div>{js}</body></html>"""
@@ -301,25 +316,143 @@ def firewall_admin(view: dict) -> dict | None:
     return view.get("admin") if view.get("admin_in_force") and not view.get("init_pending") else None
 
 
-def render_firewall(st: dict, admin: dict | None = None, state: str = "protecting") -> str:
+def _where_how(plain: str) -> tuple[str, str]:
+    """"Where to" and "How" from a rule's one-line description (policy.describe_rule)."""
+    desc = plain.split(": ", 1)[-1]
+    if " → " in desc:
+        desc = desc.split(" → ", 1)[1]
+    where, sep, how = desc.rpartition(" on ")
+    if not sep:
+        where, how = desc, ""
+    return where, how
+
+
+NO_RULES = '<div class="row sub">No outbound rules. Everything to the internet is blocked.</div>'
+SWITCH_PATH = "/firewall/rule-set"
+TOKEN_SECONDS = 600
+FORM_FIELDS = ("set", "base", "expires", "set_hash", "token")
+NEEDS_SCRIPT = "Switching rule sets needs this page's script."
+STILL_IN_FORCE = "The previous rules are still in force."
+RESTORE_FAILED = "Putting the previous rules back also failed. Run fw-agent repair on the gateway."
+NOT_FROM_PAGE = "This request did not come from this page."
+OUT_OF_DATE = "This page is out of date. Reload it and try again."
+
+
+def page_token(secret: bytes, base: str, set_hash: str, set_id: str, expires) -> str:
+    """The token a switch form carries: binds the live rules shown, the set file previewed, the set
+    and the expiry time to this page process's own secret."""
+    msg = f"{base}|{set_hash}|{set_id}|{expires}".encode()
+    return hmac.new(secret, msg, hashlib.sha256).hexdigest()
+
+
+def _set_table(rules: list[str]) -> str:
+    """A saved set's rules (describe_rule(full=True) lines), in the live table's columns."""
+    rows = ""
+    for text in rules:
+        title, _, rest = str(text).partition(": ")
+        who = rest.split(" → ", 1)[0] if " → " in rest else ""
+        where, how = _where_how(str(text))
+        rows += (f'<tr><td>{escape(title)}</td><td>{escape("All devices" if who == "all devices" else who)}</td>'
+                 f'<td>{escape(where)}</td><td>{escape(how)}</td></tr>')
+    if not rows:
+        return NO_RULES
+    return (f'<div style="overflow-x:auto"><table><tr><th>Rule</th><th>Who</th><th>Where to</th><th>How</th></tr>'
+            f'{rows}</table></div>')
+
+
+# The Firewall page's own script for rule sets. Trusted code written here only, run under the
+# response's nonce. It never builds markup from set data: it clones the server-rendered template,
+# and shows or hides elements that are already in the page.
+SWITCH_SCRIPT = """(function(){
+var t=document.getElementById('rs-tpl'),f=document.getElementById('rs-forms');if(!t||!f)return;
+document.getElementById('rs-slot').appendChild(t.content.cloneNode(true));
+document.getElementById('rs-flow').appendChild(f.content.cloneNode(true));
+document.getElementById('rs-noscript').hidden=true;
+var sel=document.getElementById('rs'),go=document.getElementById('rs-go'),cur=sel.getAttribute('data-current');
+function each(q,fn){Array.prototype.forEach.call(document.querySelectorAll(q),fn);}
+function hideAsks(){each('.rs-ask',function(x){x.hidden=true;});}
+function show(){var v=sel.value,pv=v!==cur;
+document.getElementById('rs-live').hidden=pv;
+each('.rs-set',function(x){x.hidden=!pv||x.getAttribute('data-set')!==v;});
+var now=document.getElementById('rs-now'),stays=document.getElementById('rs-stays');
+if(now)now.hidden=pv;if(stays)stays.hidden=!pv;go.hidden=!pv;hideAsks();}
+sel.addEventListener('change',show);
+go.addEventListener('click',function(){hideAsks();each('.rs-ask',function(x){if(x.getAttribute('data-set')===sel.value)x.hidden=false;});});
+each('.rs-cancel',function(b){b.addEventListener('click',hideAsks);});
+each('.rs-ask',function(x){x.addEventListener('submit',function(){each('.rs-ask button',function(b){b.disabled=true;});});});
+show();})();"""
+
+
+def _switch_card(live_table: str, switch: dict, protecting: bool, init_pending: bool) -> str:
+    """The "Allowed out to the internet" card with the rule-set dropdown (setting on). Every value
+    from `switch` is escaped here: set names and rules come from files on disk (rule 4f)."""
+    blocked = switch.get("blocked")
+    if blocked is None and (not protecting or init_pending):  # rule 42: never state what it can't know
+        blocked = "The firewall is not protecting right now."
+    notes = ""
+    if switch.get("result"):
+        notes += f'<div class="done">{escape(str(switch["result"]))}</div>'
+    if switch.get("error"):
+        notes += f'<div class="banner" {RED}>{escape(str(switch["error"]))}</div>'
+    head = '<div class="head rs-head"><h2>Allowed out to the internet</h2>'
+    if blocked:
+        return (f'<section class="card">{head}</div><div class="rs-line">{escape(str(blocked))}</div>{notes}'
+                f'<div id="rs-live">{live_table}</div></section>')
+    sets = switch.get("sets") or []
+    current = switch.get("in_force")
+    if current not in {s["id"] for s in sets}:
+        current = None
+    now_name = next((s["name"] for s in sets if s["id"] == current), None)
+    if now_name is None:
+        now_line, stays_line = "Unsaved changes are in force.", "Unsaved changes stay in force until you apply."
+    else:
+        now_line, stays_line = f"{now_name} is in force.", f"{now_name} stays in force until you apply."
+    options = '<option value="" selected>Unsaved changes</option>' if current is None else ""
+    for s in sets:
+        sel = " selected" if s["id"] == current else ""
+        options += f'<option value="{escape(str(s["id"]))}"{sel}>{escape(str(s["name"]))}</option>'
+    host = escape(os.uname().nodename)
+    forms = tables = ""
+    for s in sets:
+        sid, name = escape(str(s["id"])), escape(str(s["name"]))
+        tables += f'<div class="rs-set pv" data-set="{sid}" hidden>{_set_table(s.get("rules") or [])}</div>'
+        if s["id"] == current:
+            continue
+        hidden = "".join(f'<input type="hidden" name="{k}" value="{escape(str(v))}">' for k, v in (
+            ("set", s["id"]), ("base", switch.get("base", "")), ("expires", switch.get("expires", "")),
+            ("set_hash", s.get("set_hash", "")), ("token", s.get("token", ""))))
+        forms += (f'<form method="post" action="{SWITCH_PATH}" class="rs-ask" data-set="{sid}" hidden>'
+                  f'<div class="note">Make <b>{name}</b> active on {host}?<div class="rs-buttons">'
+                  f'<button type="submit">Apply {name}</button><button type="button" class="rs-cancel">Cancel</button>'
+                  f'</div></div>{hidden}</form>')
+    controls = (f'<template id="rs-tpl"><div class="rs-controls"><label for="rs" class="sub">Rule set</label>'
+                f'<select id="rs" data-current="{escape(current or "")}">{options}</select>'
+                f'<button type="button" id="rs-go" hidden>Apply</button></div></template>')
+    return (f'<section class="card">{head}<div id="rs-slot"></div>{controls}</div>'
+            f'<div class="rs-line" id="rs-now">{escape(now_line)}</div>'
+            f'<div class="rs-line" id="rs-stays" hidden>{escape(stays_line)}</div>'
+            f'<div class="rs-line" id="rs-noscript">{escape(NEEDS_SCRIPT)}</div>{notes}'
+            f'<div id="rs-flow"></div><template id="rs-forms">{forms}</template>'
+            f'<div id="rs-live">{live_table}</div>{tables}</section>')
+
+
+def render_firewall(st: dict, admin: dict | None = None, state: str = "protecting",
+                    switch: dict | None = None) -> str:
     """Everything that is let through. `admin` is Engine.settings_view()["admin"] (ports in force);
-    `state` is Engine.page_state(), the same the pill shows. Only a protecting gateway enforces it."""
+    `state` is Engine.page_state(), the same the pill shows. Only a protecting gateway enforces it.
+    `switch` is the rule-set dropdown's data (status_page_can_switch_sets on); None leaves the card
+    exactly as it is without the setting."""
     protecting = state == "protecting"
     rule_rows = ""
     for r in st["rules"]:
-        desc = r["plain"].split(": ", 1)[-1]
-        if " → " in desc:
-            desc = desc.split(" → ", 1)[1]
-        where, sep, how = desc.rpartition(" on ")
-        if not sep:
-            where, how = desc, ""
+        where, how = _where_how(r["plain"])
         who = ", ".join(r["devices"]) or "All devices"
         paused = "" if r["enabled"] else ' <span class="pill muted-pill">Paused</span>'
         rule_rows += (f'<tr><td>{escape(r["title"])}{paused}</td><td>{escape(who)}</td><td>{escape(where)}</td>'
                       f'<td>{escape(how)}</td><td>{_fmt_bytes(r["bytes"])}</td>'
                       f'<td><a href="/rule/{escape(r["id"])}">Details</a></td></tr>')
     rules = (f'<div style="overflow-x:auto"><table><tr><th>Rule</th><th>Who</th><th>Where to</th><th>How</th><th>Used</th><th></th></tr>'
-             f'{rule_rows}</table></div>') if rule_rows else '<div class="row sub">No outbound rules. Everything to the internet is blocked.</div>'
+             f'{rule_rows}</table></div>') if rule_rows else NO_RULES
     forwards = st.get("port_forwards", [])
     in_rows = ""
     for f in forwards:
@@ -355,7 +488,8 @@ def render_firewall(st: dict, admin: dict | None = None, state: str = "protectin
     return (warning
             + intro("Firewall", "Everything that is let through. Anything not on this page is blocked." if protecting
                     else "What is set up to be let through.")
-            + f'<section class="card"><div class="head"><h2>Allowed out to the internet</h2></div>{rules}</section>'
+            + (f'<section class="card"><div class="head"><h2>Allowed out to the internet</h2></div>{rules}</section>'
+               if switch is None else _switch_card(rules, switch, protecting, bool(st.get("init_pending"))))
             + f'<section class="card"><div class="head"><h2>Let in from the internet</h2></div>{let_in}</section>'
             + f'<section class="card"><div class="head"><h2>Always on</h2><a href="/settings">Settings</a></div>{always_rows}'
             + '<div class="note">The AI can\'t change these.</div></section>')
@@ -478,6 +612,7 @@ class StatusServer(ThreadingHTTPServer):
                  tls: ssl.SSLContext | None = None):
         self.engine, self.device, self.wan, self.port, self.tls = engine, device, wan, address[1], tls
         self.scheme = "https" if tls else "http"
+        self.form_secret = secrets.token_bytes(32)  # signs this listener's rule-set forms; memory only
         super().__init__(address, Handler)
 
     def get_request(self):
@@ -640,7 +775,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Security-Policy",
                          f"default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-{nonce}'; "
-                         "form-action 'none'; base-uri 'none'; frame-ancestors 'none'")
+                         "form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
         self.end_headers()
         self.wfile.write(data)
 
@@ -660,7 +795,152 @@ class Handler(BaseHTTPRequestHandler):
             self._error(RuntimeError(f"Unexpected problem ({type(e).__name__}). See `fw-agent status` on the gateway."), 500)
 
     def _page(self, title: str, active: str, body: str, state: str | None = None, **kw) -> str:
-        return page(title, active, body, state=state or self.engine.page_state(), **kw)
+        return page(title, active, body, state=state or self.engine.page_state(),
+                    switching=bool(self.engine.config.status_page_can_switch_sets), **kw)
+
+    # ---- the Firewall page and its one POST (rule-set switch)
+    def _set_hash(self, set_id: str) -> str | None:
+        if set_id == rulesets.EMPTY_ID:
+            return "builtin"
+        return rulesets.file_hash(self.engine.config.sets_dir, set_id)
+
+    def _switch_view(self, result: str | None, error: str | None) -> dict | None:
+        """The dropdown's data, or None while the setting is off. The config was re-read for this
+        request by `_auth` (Engine.credentials)."""
+        eng = self.engine
+        if not eng.config.status_page_can_switch_sets:
+            return None
+        view = {"sets": [], "in_force": None, "blocked": eng.switch_blocked(), "base": "", "expires": 0,
+                "result": result, "error": error}
+        if view["blocked"]:
+            return view
+        base = eng.policy_hash()  # first: a change made after this is refused, never applied unseen
+        expires = int(time.time()) + TOKEN_SECONDS
+        first = {s["id"]: self._set_hash(s["id"]) for s in eng.rule_sets()["sets"]}
+        info = eng.rule_sets()
+        for s in info["sets"]:
+            h = self._set_hash(s["id"])
+            # The file read for the preview must be the one the token binds: a file that changed
+            # while the page was being built is left out until the next load.
+            if h is None or first.get(s["id"]) != h:
+                continue
+            token = page_token(self.server.form_secret, base, h, s["id"], expires)
+            view["sets"].append({**s, "set_hash": h, "token": token})
+        view.update(in_force=info["in_force"], base=base, expires=expires)
+        return view
+
+    def _switched_message(self, query: str) -> str | None:
+        """"<name> is active." for /firewall?switched=<id>, when that id is a kept switch."""
+        ids = parse_qs(query).get("switched") or []
+        if len(ids) != 1 or not re.fullmatch(r"[a-f0-9]{8,32}", ids[0]):
+            return None
+        e = self.engine._entry(ids[0])
+        summary = str((e or {}).get("summary") or "")
+        if (e and e.get("status") == "confirmed" and e.get("applied_origin") == "page"
+                and summary.startswith("Switched to ")):
+            return f"{summary[len('Switched to '):]} is active."
+        return None
+
+    def _firewall(self, result: str | None = None, error: str | None = None, code: int = 200) -> None:
+        eng = self.engine
+        state = eng.page_state()  # one reading for both the pill and the page's own wording
+        switch = self._switch_view(result, error)
+        body = render_firewall(eng.status(), firewall_admin(eng.settings_view()), state, switch)
+        script = SWITCH_SCRIPT if switch is not None and not switch.get("blocked") else ""
+        self._send(self._page("Firewall", "firewall", body, state=state, script=script), code)
+
+    def do_POST(self):
+        # Exactly one address takes a POST; every other one is refused as before, without
+        # touching the engine.
+        if self.path != SWITCH_PATH:
+            return self._view_only()
+        try:
+            if self._wan_ok() and self._host_ok() and self._auth():
+                self._switch()
+        except (EngineError, PolicyError) as e:
+            self._error(e, 409)
+        except (BrokenPipeError, ConnectionError, TimeoutError):
+            pass
+        except Exception as e:  # never a traceback or a dropped connection
+            self._error(RuntimeError(f"Unexpected problem ({type(e).__name__}). See `fw-agent status` on the gateway."), 500)
+
+    def _form(self) -> dict | None:
+        """The POST body as exactly the expected fields, each once; None after answering a refusal."""
+        if self.headers.get_all("Transfer-Encoding"):
+            self._plain(400, "This request is not in the expected form.")
+            return None
+        lengths = self.headers.get_all("Content-Length") or []
+        if len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,6}", lengths[0].strip()):
+            self._plain(400, "This request is not in the expected form.")
+            return None
+        n = int(lengths[0])
+        if n > 2048:
+            self._plain(413, "This request is too large.")
+            return None
+        ctype = (self.headers.get_all("Content-Type") or [""])
+        if len(ctype) != 1 or ctype[0].split(";", 1)[0].strip().lower() != "application/x-www-form-urlencoded":
+            self._plain(415, "This request is not in the expected form.")
+            return None
+        body = self.rfile.read(n)
+        try:
+            pairs = parse_qsl(body.decode("ascii"), keep_blank_values=True, strict_parsing=True,
+                              max_num_fields=len(FORM_FIELDS))
+        except (UnicodeDecodeError, ValueError):
+            pairs = None
+        if len(body) != n or pairs is None or sorted(k for k, _ in pairs) != sorted(FORM_FIELDS):
+            self._plain(400, "This request is not in the expected form.")
+            return None
+        return dict(pairs)
+
+    def _same_origin(self) -> bool:
+        """The browser says the form was sent from this page: its Origin (or, without one, its
+        Referer) names the very address this request was made to. Origin "null" is a refusal."""
+        own = f"{self.server.scheme}://{self.headers.get('Host')}"
+        origins = self.headers.get_all("Origin") or []
+        if origins:
+            return len(origins) == 1 and origins[0] == own
+        referers = self.headers.get_all("Referer") or []
+        return len(referers) == 1 and referers[0].startswith(own + "/")
+
+    def _token_ok(self, f: dict) -> bool:
+        if not (rulesets_id_ok(f["set"]) and re.fullmatch(r"[0-9a-f]{16}", f["base"])
+                and re.fullmatch(r"[0-9]{1,12}", f["expires"]) and re.fullmatch(r"[0-9a-f]{64}|builtin", f["set_hash"])
+                and re.fullmatch(r"[0-9a-f]{64}", f["token"])):
+            return False
+        want = page_token(self.server.form_secret, f["base"], f["set_hash"], f["set"], f["expires"])
+        return hmac.compare_digest(want, f["token"]) and int(f["expires"]) >= time.time()
+
+    def _after_failure(self, e: Exception) -> str:
+        """What to say about the rules in force after a switch did not happen (rules 4c, 4g)."""
+        change_id = getattr(e, "change_id", None)
+        entry = self.engine._entry(change_id) if change_id else None
+        status = entry.get("status") if entry else None
+        if status is None or status == "failed":   # refused before going live, or put back
+            return STILL_IN_FORCE
+        if status == NEEDS_REPAIR:
+            return RESTORE_FAILED
+        return "Run fw-agent status on the gateway to see which rules are in force."
+
+    def _switch(self) -> None:
+        eng = self.engine
+        if not eng.config.status_page_can_switch_sets:  # config was just re-read by _auth
+            return self._plain(403, "Switching rule sets from this page is turned off, so nothing was changed.")
+        f = self._form()
+        if f is None:
+            return
+        if not self._same_origin():
+            return self._plain(403, NOT_FROM_PAGE)
+        if not self._token_ok(f):
+            return self._firewall(error=OUT_OF_DATE, code=403)
+        try:
+            entry = eng.switch_to_set(f["set"], f["base"], f["set_hash"], self.client_address[0])
+        except (EngineError, PolicyError) as e:
+            return self._firewall(error=f"{e} {self._after_failure(e)}", code=409)
+        self.send_response(303)
+        self.send_header("Location", f"/firewall?switched={entry['id']}")
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
 
     def _get(self, path: str) -> None:
         eng = self.engine
@@ -671,9 +951,7 @@ class Handler(BaseHTTPRequestHandler):
             body = render_rule(eng.status(), m.group(1), raw)
             return self._send(self._page("Rule", "firewall", body) if body else page("Not found", "", "<p>No such rule.</p>"), 200 if body else 404)
         if path in ("/firewall", "/port-forwarding", "/rdp"):
-            state = eng.page_state()  # one reading for both the pill and the page's own wording
-            body = render_firewall(eng.status(), firewall_admin(eng.settings_view()), state)
-            return self._send(self._page("Firewall", "firewall", body, state=state))
+            return self._firewall(result=self._switched_message(urlparse(self.path).query))
         if m := re.fullmatch(r"/(?:network|dhcp|lan|dns)|/(?:network|dns)/lookup/([A-Za-z0-9.-]{1,253})", path):
             body = intro("Network", "The devices on the LAN, the addresses they are given and the names they can be reached by.") + render_network(
                 eng.config.dnsmasq_path, eng.lease_file, eng.config.lan_network, eng.config.dhcp_range,
@@ -710,6 +988,10 @@ class Handler(BaseHTTPRequestHandler):
         self._send(page("Not found", "", "<p>Not found.</p>"), 404)
 
 
+def rulesets_id_ok(set_id: str) -> bool:
+    return isinstance(set_id, str) and rulesets._ID.fullmatch(set_id) is not None
+
+
 def _recovery_loop(engine: Engine, every: int = 10) -> None:
     """Undo unconfirmed changes past their deadline in case a watchdog died, and reload the
     rules if something removed them."""
@@ -735,7 +1017,7 @@ def serve(engine: Engine) -> None:
                for host, device, wan in listeners(cfg)]
     threading.Thread(target=_recovery_loop, args=(engine,), daemon=True).start()
     where = f"LAN, and the WAN port {cfg.wan_if}" if len(servers) > 1 else "LAN only"
-    print(f"Status page on {engine.page_scheme()}://{cfg.lan_ip}:{cfg.web_port}/ ({where}); view-only", flush=True)
+    print(f"Status page on {engine.page_scheme()}://{cfg.lan_ip}:{cfg.web_port}/ ({where}); {"view-only, except rule sets" if cfg.status_page_can_switch_sets else "view-only"}", flush=True)
     if tls:
         print(f"Certificate fingerprint (SHA-256): {engine.certificate_fingerprint()}", flush=True)
     for extra in servers[1:]:

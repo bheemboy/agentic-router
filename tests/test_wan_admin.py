@@ -555,7 +555,7 @@ def test_no_page_offers_a_way_to_change_anything(tmp_path):
     for path in ("/", "/history", "/blocked", "/raw", "/rule/youtube", f"/proposal/{prop['id']}"):
         status, body, r = req("GET", path)
         assert status == 200 and "<form" not in body and "<button" not in body, path
-        assert "form-action 'none'" in r.getheader("Content-Security-Policy")
+        assert "form-action 'self'" in r.getheader("Content-Security-Policy")
     for method in ("POST", "PUT", "DELETE", "PATCH", "OPTIONS", "TRACE", "BREW"):
         for path in ("/", f"/approve/{prop['id']}", f"/undo/{done['id']}", f"/discard/{prop['id']}"):
             status, body, r = req(method, path, origin)

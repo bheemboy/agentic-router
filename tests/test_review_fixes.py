@@ -873,7 +873,7 @@ def test_status_page_cannot_keep_or_undo_a_change(tmp_path):
     status, body, r = req("GET", "/")
     assert status == 200 and "lockout test" in body and f"fw-agent confirm {prop['id']}" in body
     csp = r.getheader("Content-Security-Policy")
-    assert "'unsafe-inline'" not in csp.split("script-src")[1] and "form-action 'none'" in csp
+    assert "'unsafe-inline'" not in csp.split("script-src")[1] and "form-action 'self'" in csp
     assert req("GET", f"/applied/{prop['id']}")[0] == 404           # that page is gone
     for action in ("confirm", "rollback"):
         assert req("POST", f"/{action}/{prop['id']}", origin)[0] == 405

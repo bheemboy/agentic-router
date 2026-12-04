@@ -1168,6 +1168,11 @@ class Engine:
                 raise EngineError(self.RULES_CHANGED)
             return self.apply(prop["id"], approved_by=f"status page from {clean_text(str(client), 40)}",
                               rollback=False, origin="page")
+        except (EngineError, PolicyError) as e:
+            # The page looks up this change's history entry, if any, to say truthfully whether
+            # the previous rules are in force (`failed`, or refused before going live) or not.
+            e.change_id = prop["id"]
+            raise
         finally:
             try:
                 self.discard(prop["id"])  # discards only a proposal still waiting: it never lingers
