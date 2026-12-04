@@ -217,13 +217,29 @@ def test_repair_names_the_way_out_when_the_account_changed(tmp_path):
     eng.store.update_history(e["id"], status="needs_repair")
     eng.sys.accounts = [("root", 0), ("admin", 1002)]
     eng.sys.log.clear()
-    with pytest.raises(EngineError, match="remove admin.tunnel_account"):
+    with pytest.raises(EngineError) as err:
         eng.repair()
     assert not nft_loads(eng)
+    said = str(err.value)
+    # rule 26: only ways out that work while a repair is due (init refuses until it is done)
+    assert "user number 1001" in said and "restart the gateway" in said
+    assert "remove admin.tunnel_account" not in said
+
+
+def test_the_account_changed_message_names_the_number_and_both_ways_out(tmp_path):
+    eng, _, _ = tunnel_gateway(tmp_path)
+    eng.sys.accounts = [("root", 0), ("admin", 1002)]
+    prop = eng.propose([YT], "yt")
+    with pytest.raises(EngineError) as err:
+        eng.apply(prop["id"], approved_by="t")
+    said = str(err.value)
+    assert "user number 1001" in said and "remove admin.tunnel_account" in said and "fw-agent init" in said
+    assert "user number 1001" in eng.status()["wan_admin"]["tunnel_problem"]
 
 
 @pytest.mark.parametrize("key,value", [("allowstreamlocalforwarding", "yes"), ("allowtcpforwarding", "yes"),
-    ("permittty", "yes"), ("forcecommand", "none"), ("x11forwarding", "yes"), ("allowagentforwarding", "yes")])
+    ("permittty", "yes"), ("forcecommand", "none"), ("x11forwarding", "yes"), ("allowagentforwarding", "yes"),
+    ("permituserrc", "yes")])
 def test_ssh_settings_for_the_tunnel_account_are_checked(tmp_path, key, value):
     eng, _, _ = tunnel_engine(tmp_path)
     ssh_says_for_admin(eng, **{key: value})
@@ -239,7 +255,7 @@ def test_ssh_settings_for_the_tunnel_account_are_checked(tmp_path, key, value):
 
 
 @pytest.mark.parametrize("key", ["allowstreamlocalforwarding", "allowtcpforwarding", "permittty",
-                                 "forcecommand", "x11forwarding", "allowagentforwarding"])
+                                 "forcecommand", "x11forwarding", "allowagentforwarding", "permituserrc"])
 def test_a_missing_ssh_setting_is_a_problem(tmp_path, key):
     eng, _, _ = tunnel_engine(tmp_path)
     ssh_says_for_admin(eng, **{key: None})
@@ -270,6 +286,25 @@ def test_ssh_settings_are_asked_for_every_address_and_admin_port(tmp_path):
             assert f"user=admin,host=fwagent-check,addr=192.0.2.1,laddr={laddr},lport={port}" in specs
     assert {s.split(",")[0] for s in specs} == {"user=admin"}       # WAN SSH is off: only the tunnel account
     assert any("laddr=2001:db8::2" in s for s in specs)
+
+
+def test_no_admin_ports_is_could_not_check(tmp_path):
+    eng, _, _ = tunnel_engine(tmp_path, admin={"tunnel_account": "admin", "tcp_ports": []})
+    with pytest.raises(EngineError, match="could not be checked"):
+        eng.activate_initial()
+    assert not nft_loads(eng)
+
+
+def test_ssh_settings_are_asked_for_a_client_on_the_lan(tmp_path):
+    # A `Match Address 192.168.10.0/24` block that gives the account a TTY again must be caught.
+    eng, _, _ = tunnel_gateway(tmp_path)
+    bad = dict(eng.sys.sshd, permittty="yes")
+    eng.sys.sshd_for = lambda spec: bad if spec.startswith("user=admin,") and ",addr=192.168.10.2," in spec else eng.sys.sshd
+    refused_apply(eng, "permittty")
+    eng.sys.sshd_for = None
+    eng.sys.log.clear()
+    apply_ok(eng, [YT])
+    assert "user=admin,host=fwagent-check,addr=192.168.10.2,laddr=192.168.10.1,lport=22" in sshd_specs(eng)
 
 
 def test_tunnels_off_asks_nothing_new(tmp_path):
@@ -358,6 +393,16 @@ def test_dry_run_without_the_account_shows_no_lines_and_says_why(tmp_path):
     assert eng.config.tunnel_uid is None
     assert "skuid" not in compile_nft(eng.policy(), eng.config)
     assert any("admin" in n and "not on this machine" in n for n in eng.notes)
+
+
+@pytest.mark.parametrize("uid", [0, 999, 65534])
+def test_dry_run_with_an_unsuitable_number_shows_no_lines_and_says_why(tmp_path, uid):
+    cfg, _ = make_cfg(tmp_path, **TUNNELS)
+    sys_ = FakeSystem()
+    sys_.accounts = [("admin", uid)]
+    eng = Engine(cfg, Store(cfg.state_dir), sys_)
+    assert "skuid" not in compile_nft(eng.policy(), eng.config)
+    assert any("admin" in n and f"user number {uid}" in n for n in eng.notes)
 
 
 def test_dry_run_with_the_account_shows_its_lines(tmp_path):

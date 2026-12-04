@@ -43,7 +43,7 @@ class FakeSystem(System):
             "gssapiauthentication", "permitemptypasswords")}
         # ...and what it says for the account for SSH tunnels: tunnels to the LAN and nothing else.
         self.sshd.update({"allowstreamlocalforwarding": "no", "allowtcpforwarding": "local", "permittty": "no",
-                          "x11forwarding": "no", "allowagentforwarding": "no",
+                          "x11forwarding": "no", "allowagentforwarding": "no", "permituserrc": "no",
                           "forcecommand": "/usr/sbin/nologin"})
         self.sshd_for = None
         self.accounts: list[tuple[str, int]] | None = [("root", 0)]   # (name, user number); None: can't be read
