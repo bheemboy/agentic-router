@@ -1194,6 +1194,13 @@ class Engine:
             self._recover_expired_locked()
             self._refuse_if_broken()
             self._refuse_if_reset_unfinished()
+            try:  # a save or delete is never a change: say so before any "not switched on" message
+                early_kind = self.store.load_proposal(proposal_id).get("kind", "change")
+            except PolicyError:
+                early_kind = "change"  # the normal load below reports it
+            if early_kind in self.SET_KINDS:
+                raise EngineError("this proposal saves or deletes a rule set; it never changes the live rules, "
+                                  "so it is not applied like a change")
             if self._init_marker() is not None:
                 raise EngineError("the first activation is still waiting for confirmation; finish `fw-agent init` first")
             if self._off_pending() and not self.sys.dry_run:
@@ -1211,8 +1218,7 @@ class Engine:
             if page and kind != "switch":
                 raise EngineError("the status page can only switch to a saved rule set")
             if kind not in ("change", "switch"):
-                raise EngineError("this proposal saves or deletes a rule set; it is approved with "
-                                  "`fw-agent approve`, never applied as a change")
+                raise EngineError("this proposal has a kind this version can't apply")
             if prop.get("applied") or prop.get("state", "waiting") != "waiting":
                 raise EngineError("this proposal was already applied or discarded")
             created = _parse(prop.get("created_at"))

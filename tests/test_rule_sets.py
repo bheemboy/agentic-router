@@ -749,3 +749,143 @@ def test_a_switch_can_be_undone(sw):
     apply_ok_id = sw.apply(undo["id"], approved_by="t")["id"]
     sw.confirm(apply_ok_id)
     assert rule_ids(sw) == ["aws-iot", "cid-services"]
+
+
+# ================================================================ Task 4: command line and chat
+def call(server, name, args):
+    import asyncio
+    return str(asyncio.run(server.call_tool(name, args)))
+
+
+def type_answers(monkeypatch, *answers):
+    it = iter(answers)
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(it))
+
+
+def test_cli_approve_saves_a_set_after_typed_yes(eng, monkeypatch, capsys):
+    p = eng.propose_set_save("a", "A", [CID])
+    type_answers(monkeypatch, "yes")
+    assert cli.approve_proposal(eng, eng.store.load_proposal(p["id"]), yes=False) == 0
+    assert (eng.config.sets_dir / "a.json").exists()
+    out = capsys.readouterr().out
+    assert 'Saved the rule set "A"' in out and "confirm" not in out.lower()
+    assert eng.store.history()[-1]["approved_by"] and eng.store.history()[-1]["status"] == "saved"
+    d = eng.propose_set_delete("a")
+    type_answers(monkeypatch, "y")
+    assert cli.approve_proposal(eng, eng.store.load_proposal(d["id"]), yes=False) == 0
+    assert not (eng.config.sets_dir / "a.json").exists()
+    assert 'Deleted the rule set "A"' in capsys.readouterr().out
+
+
+def test_cli_approve_refuses_without_yes(eng, monkeypatch, capsys):
+    p = eng.propose_set_save("a", "A", [CID])
+    type_answers(monkeypatch, "")
+    assert cli.approve_proposal(eng, eng.store.load_proposal(p["id"]), yes=False) == 1
+    assert not (eng.config.sets_dir / "a.json").exists() and "Not applied" in capsys.readouterr().out
+    assert eng.store.history() == []
+
+
+def test_cli_approve_of_a_switch_proposal_is_refused_plainly(eng, capsys):
+    p = eng.propose_set_save("a", "A", [CID])
+    prop = eng.store.load_proposal(p["id"])
+    prop["kind"] = "switch"
+    assert cli.approve_proposal(eng, prop, yes=True) == 1
+    assert "status page" in capsys.readouterr().out and eng.store.history() == []
+
+
+def test_set_proposals_are_refused_by_apply_with_a_clear_message_even_while_off(tmp_path):
+    e = live_engine(tmp_path, activated=False)
+    e.config.sets_dir = tmp_path / "sets"
+    e._reload_config = lambda: None
+    p = e.propose_set_save("a", "A", [CID])
+    with pytest.raises(EngineError, match="saves or deletes a rule set") as ei:
+        e.apply(p["id"], approved_by="t")
+    assert "fw-agent approve" not in str(ei.value) and "not switched on" not in str(ei.value)
+    assert e.approve_set_change(p["id"], "owner")["status"] == "saved"   # saving works while off
+
+
+def test_cli_status_shows_the_set_in_force(eng, capsys):
+    cli.cmd_status(eng, False)
+    assert "Rule sets: No rules (block everything)" in capsys.readouterr().out   # nothing allowed matches it
+    apply_ok(eng, [add(IOT)])
+    cli.cmd_status(eng, False)
+    assert "Rule sets: Unsaved changes" in capsys.readouterr().out
+    eng.approve_set_change(eng.propose_set_save("a", "Hub A", [IOT])["id"], "owner")
+    eng.approve_set_change(eng.propose_set_save("b", "Hub B", [CID])["id"], "owner")
+    cli.cmd_status(eng, False)
+    out = capsys.readouterr().out
+    assert "Rule sets: Hub A" in out and "Hub B" in out
+    (eng.config.sets_dir / "bad.json").write_text("{not json")
+    cli.cmd_status(eng, False)
+    assert "bad.json" in capsys.readouterr().out
+
+
+@pytest.fixture
+def chat_eng(tmp_path):
+    from test_review_fixes import LiveFakeSystem, make_cfg
+    c, _ = make_cfg(tmp_path, chat_can_apply=True)
+    e = Engine(c, Store(c.state_dir), LiveFakeSystem())
+    e._start_watchdog = lambda change_id, nonce="": None
+    (e.store.dir / "init-confirmed").write_text("x")
+    e.config.sets_dir = tmp_path / "sets"
+    e._reload_config = lambda: None
+    return e
+
+
+def test_chat_save_and_apply_writes_the_set_without_a_confirm_step(chat_eng):
+    pytest.importorskip("mcp")
+    s = _mcp_tools(chat_eng)
+    names = [t.name for t in __import__("asyncio").run(s.list_tools())]
+    for n in ("list_rule_sets", "propose_save_rule_set", "propose_save_live_rules_as_set", "propose_delete_rule_set"):
+        assert n in names
+    out = call(s, "propose_save_rule_set", {"set_id": "hub", "name": "Hub", "rules": [CID]})
+    assert "cid.example.com" in out and not (chat_eng.config.sets_dir / "hub.json").exists()
+    pid = chat_eng.open_proposals()[0]["id"]
+    assert pid in out
+    assert "waiting" in call(s, "check_proposal", {"proposal_id": pid})
+    res = call(s, "apply_change", {"proposal_id": pid})
+    assert '"saved"' in res and "hub" in res and "next" not in res and "confirm" not in res
+    assert (chat_eng.config.sets_dir / "hub.json").exists()
+    assert "saved" in call(s, "check_proposal", {"proposal_id": pid})
+    assert "Hub" in call(s, "list_rule_sets", {})
+    # live rules as a set, then delete
+    apply_ok(chat_eng, [add(IOT)])
+    out = call(s, "propose_save_live_rules_as_set", {"set_id": "now", "name": "Now"})
+    pid2 = [p for p in chat_eng.open_proposals() if p["id"] in out][0]["id"]
+    assert '"saved"' in call(s, "apply_change", {"proposal_id": pid2})
+    out = call(s, "propose_delete_rule_set", {"set_id": "hub"})
+    pid3 = [p for p in chat_eng.open_proposals() if p["id"] in out][0]["id"]
+    assert '"deleted"' in call(s, "apply_change", {"proposal_id": pid3})
+    assert not (chat_eng.config.sets_dir / "hub.json").exists()
+    assert "Error" in call(s, "propose_save_rule_set", {"set_id": "no-rules", "name": "x", "rules": []})
+
+
+def test_chat_apply_of_a_set_needs_chat_can_apply(eng):
+    pytest.importorskip("mcp")
+    s = _mcp_tools(eng)                       # chat_can_apply is off in this config
+    names = [t.name for t in __import__("asyncio").run(s.list_tools())]
+    assert "apply_change" not in names and "propose_save_rule_set" in names
+    out = call(s, "propose_save_rule_set", {"set_id": "a", "name": "A", "rules": [CID]})
+    assert "fw-agent approve" in out and "view_at" in out
+    p = eng.open_proposals()[0]
+    with pytest.raises(EngineError, match="chat_can_apply"):
+        eng.approve_set_change(p["id"], "chat user", origin="chat")
+    assert not (eng.config.sets_dir / "a.json").exists()
+
+
+def test_chat_instructions_list_the_sets_and_say_how_they_work(chat_eng):
+    pytest.importorskip("mcp")
+    chat_eng.approve_set_change(chat_eng.propose_set_save("a", "Hub A", [CID])["id"], "owner")
+    s = _mcp_tools(chat_eng)
+    text = s.instructions if hasattr(s, "instructions") else s._mcp_server.instructions
+    assert "Hub A" in text and "status page" in text and "outbound allow rules" in text
+
+
+def test_chat_set_proposals_count_toward_the_flood_limit(chat_eng):
+    pytest.importorskip("mcp")
+    from fwagent import mcp_server
+    s = _mcp_tools(chat_eng)
+    for i in range(mcp_server.MAX_OPEN_CHAT_PROPOSALS):
+        assert "Error" not in call(s, "propose_save_rule_set", {"set_id": f"s{i}", "name": f"S{i}", "rules": [CID]})
+    assert "already waiting" in call(s, "propose_save_rule_set", {"set_id": "x", "name": "X", "rules": [CID]})
+    assert "already waiting" in call(s, "propose_delete_rule_set", {"set_id": "s0"})

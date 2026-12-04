@@ -57,7 +57,15 @@ Workflow:
    {approve_base}<proposal id> (that page only shows it). You cannot apply changes yourself.
 4. Use check_proposal to see whether it was approved and applied."""
 
-    mcp = FastMCP("fwagent", instructions=system_prompt(cfg, engine.policy()) + "\n" + workflow)
+    saved = [x["name"] for x in engine.rule_sets()["sets"]]
+    sets_text = f"""
+Saved rule sets: {", ".join(saved) if saved else "(none yet)"}.
+Rule sets hold only outbound allow rules, never port forwards, DHCP reservations or DNS names.
+Saving or deleting one needs the user's yes, like any change (propose_save_rule_set,
+propose_save_live_rules_as_set, propose_delete_rule_set, then apply_change). Switching to a set is
+done by the user on the status page, or by a normal replace_all proposal."""
+
+    mcp = FastMCP("fwagent", instructions=system_prompt(cfg, engine.policy()) + "\n" + workflow + "\n" + sets_text)
 
     def _err(e: Exception) -> str:
         return f"Error: {e}"
@@ -138,6 +146,43 @@ Workflow:
         return _proposal_out(prop)
 
     @mcp.tool()
+    def list_rule_sets() -> str:
+        """Saved rule sets (named lists of outbound allow rules), which one the live rules match, and any files left out."""
+        return json.dumps(engine.rule_sets(), indent=1)
+
+    @mcp.tool()
+    def propose_save_rule_set(set_id: str, name: str, rules: list[dict]) -> str:
+        """Propose saving a named rule set (outbound allow rules only). Nothing is saved by this call.
+        set_id: lowercase letters, digits and dashes. name: plain English, at most 80 characters.
+        rules: the same rule objects replace_all takes. Saving over an existing set replaces it."""
+        try:
+            _refuse_flood()
+            prop = engine.propose_set_save(set_id, name, rules, via="chat")
+        except (PolicyError, EngineError, KeyError, TypeError, ValueError, AttributeError) as e:
+            return _err(e)
+        return _proposal_out(prop)
+
+    @mcp.tool()
+    def propose_save_live_rules_as_set(set_id: str, name: str) -> str:
+        """Propose saving the allow rules in force right now as a named rule set. Nothing is saved by this call."""
+        try:
+            _refuse_flood()
+            prop = engine.propose_set_save_live(set_id, name, via="chat")
+        except (PolicyError, EngineError, KeyError, TypeError, ValueError, AttributeError) as e:
+            return _err(e)
+        return _proposal_out(prop)
+
+    @mcp.tool()
+    def propose_delete_rule_set(set_id: str) -> str:
+        """Propose deleting a saved rule set. The live rules do not change. Nothing is deleted by this call."""
+        try:
+            _refuse_flood()
+            prop = engine.propose_set_delete(set_id, via="chat")
+        except (PolicyError, EngineError, KeyError, TypeError, ValueError, AttributeError) as e:
+            return _err(e)
+        return _proposal_out(prop)
+
+    @mcp.tool()
     def propose_undo(change_id: str) -> str:
         """Propose undoing an earlier confirmed change (id from get_status or get_history). Needs approval like any change."""
         try:
@@ -173,6 +218,14 @@ Workflow:
             """Apply a proposal. ONLY call this after the user explicitly approved the diff in this conversation.
             The change undoes itself unless it is confirmed in time: follow the `next` instruction in the result."""
             try:
+                prop = engine.store.load_proposal(proposal_id)
+                kind = prop.get("kind", "change")
+                if kind == "switch":
+                    return _err(EngineError("that is a rule-set switch; switches are made on the status page"))
+                if kind in Engine.SET_KINDS:
+                    entry = engine.approve_set_change(proposal_id, "chat user", origin="chat")
+                    key = "saved" if entry["status"] == "saved" else "deleted"
+                    return json.dumps({key: entry["set_id"]})
                 entry = engine.apply(proposal_id, approved_by="chat user", rollback=True, origin="chat", side=side)
             except (PolicyError, EngineError) as e:
                 return _err(e)

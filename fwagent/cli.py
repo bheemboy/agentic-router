@@ -133,6 +133,25 @@ def apply_interactive(engine: Engine, prop: dict, yes: bool) -> int:
     return 1
 
 
+def approve_proposal(engine: Engine, prop: dict, yes: bool) -> int:
+    """`fw-agent approve`: route by kind. A change is applied and confirmed; a rule-set save or
+    delete is carried out after the same typed yes; a switch is made on the status page only."""
+    kind = prop.get("kind", "change")
+    if kind == "switch":
+        print("That is a rule-set switch. Switches are made on the status page, not from the command line.")
+        return 1
+    if kind not in Engine.SET_KINDS:
+        return apply_interactive(engine, prop, yes)
+    if not yes and not ask("Apply this change?"):
+        print("Not applied.")
+        return 1
+    entry = engine.approve_set_change(prop["id"], getpass.getuser(), origin="human")
+    name = prop["set"]["name"]
+    print(f'Saved the rule set "{name}". The live rules did not change.' if entry["status"] == "saved"
+          else f'Deleted the rule set "{name}". The live rules did not change.')
+    return 0
+
+
 def cmd_do(engine: Engine, text: str, yes: bool) -> int:
     from .nl import translate
     try:
@@ -174,6 +193,18 @@ def page_lines(st: dict, cfg) -> list[str]:
     return out
 
 
+def rule_set_lines(rs: dict) -> list[str]:
+    """The saved rule sets: which one is in force, the names, and files that were left out."""
+    names = {x["id"]: x["name"] for x in rs.get("sets", [])}
+    now = names.get(rs.get("in_force"), "Unsaved changes") if rs.get("in_force") else "Unsaved changes"
+    out = [f"Rule sets: {now}"]
+    saved = [x["name"] for x in rs.get("sets", [])]
+    if saved:
+        out.append("  Saved: " + ", ".join(saved))
+    out += [f"  ! {p}" for p in rs.get("problems", [])]
+    return out
+
+
 def cmd_status(engine: Engine, as_json: bool) -> int:
     st = engine.status()
     if as_json:
@@ -194,6 +225,9 @@ def cmd_status(engine: Engine, as_json: bool) -> int:
     for line in wan_admin_lines(st.get("wan_admin") or {}):
         print(line)
     for line in page_lines(st, engine.config):
+        print(line)
+    print()
+    for line in rule_set_lines(st.get("rule_sets") or {}):
         print(line)
     print()
     for r in st["rules"]:
@@ -521,7 +555,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "approve":
             prop = engine.store.load_proposal(args.proposal_id)
             print_proposal(prop)
-            return apply_interactive(engine, prop, args.yes)
+            return approve_proposal(engine, prop, args.yes)
         if args.cmd == "discard":
             engine.discard(args.proposal_id)
             print("Discarded.")
