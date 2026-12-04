@@ -35,8 +35,9 @@ from .compiler import (
     TABLE, compile_dnsmasq, compile_nft, dnsmasq_problems, domain_set_base, domain_set_names,
 )
 from .config import Config, ConfigError, load_config
+from . import rulesets
 from .policy import (
-    Policy, PolicyError, Store, apply_ops, atomic_write, clean_text, describe_diff, describe_rule,
+    ENGINE_FIELDS, Policy, PolicyError, Store, _rule_from_op, apply_ops, atomic_write, clean_text, describe_diff, describe_rule,
     fsync_dir, lan_changes, new_id, now_iso, forward_changes, restore_lan_ops, restore_forward_ops, validate_policy,
 )
 
@@ -852,6 +853,13 @@ class Engine:
             created = _parse(p.get("created_at"))
             if p.get("state", "waiting") != "waiting" or p.get("applied"):
                 continue
+            if p.get("kind", "change") != "change":  # rule-set proposals: their own staleness checks
+                try:
+                    if p.get("kind") in self.SET_KINDS and self._set_proposal_problem(p) is None:
+                        out.append(p)
+                except (PolicyError, KeyError, TypeError):
+                    pass
+                continue
             if created and _now() - created > PROPOSAL_TTL:
                 continue
             if p.get("base_hash") != current:
@@ -870,6 +878,161 @@ class Engine:
             if prop.get("state", "waiting") == "waiting":
                 prop["state"] = "discarded"
                 self.store.save_proposal(prop)
+
+    # ------------------------------------------------------------ rule sets: save and delete
+    # Saving or deleting a set changes a file in `paths.sets_dir` and nothing live, so it does not
+    # need the gateway on and is not blocked by an open change. It is a proposal of its own kind,
+    # approved by a person (rule 4) through `approve_set_change`, never through `apply()`.
+    SET_KINDS = ("save_set", "delete_set")
+
+    def _set_proposal(self, kind: str, summary: str, via: str, s: rulesets.RuleSet, diff: list[str],
+                      warnings: list[str], **extra) -> dict:
+        prop = {
+            "id": new_id(), "created_at": now_iso(), "kind": kind,
+            "summary": clean_text(summary, 300), "command": "", "via": clean_text(via, 20),
+            "set": {"id": s.id, "name": s.name, "rules": rulesets._rule_dicts(s.rules)},
+            "replaces_hash": rulesets.file_hash(self.config.sets_dir, s.id),
+            "diff": diff, "warnings": warnings, "state": "waiting", **extra,
+        }
+        self.store.save_proposal(prop)
+        return prop
+
+    def _set_rules_text(self, rules) -> list[str]:
+        return [f"  {describe_rule(r, full=True)}" for r in rules] or ["  (no rules: everything is blocked)"]
+
+    def propose_set_save(self, set_id: str, name: str, rules: list[dict], via: str = "cli",
+                         _base: Policy | None = None) -> dict:
+        """Propose saving `rules` as the set `set_id`. Checked as if the set were applied now: the
+        live policy with its allow rules replaced (rule 5), compiled and checked by dnsmasq's rules."""
+        if set_id == rulesets.EMPTY_ID:
+            raise rulesets.SetError("the built-in set cannot be saved over; choose another id")
+        rulesets._check_id(set_id)
+        rulesets._check_name(name)
+        if not isinstance(rules, list):
+            raise PolicyError("a rule set's rules must be a list")
+        with self._lock():
+            self._reload_config()  # describe and check against the settings as they are now
+        self._refuse_if_reset_unfinished()
+        before = self.policy() if _base is None else _base
+        after = apply_ops(before, [{"op": "replace_all", "rules": rules}], source="")
+        warnings = validate_policy(after, self.config)
+        self._check_compiles(after)
+        typed = tuple(_rule_from_op(d) for d in rulesets._rule_dicts(after.rules))
+        s = rulesets.RuleSet(id=set_id, name=name, rules=typed,
+                             saved_at="", saved_via="", config_fingerprint="")
+        existing, _ = rulesets.load_all(self.config.sets_dir, self.config)
+        same = [x.name for x in existing if x.id != set_id and rulesets.comparable(x.rules) == rulesets.comparable(s.rules)]
+        if same:
+            warnings.append(f'These rules are the same as the rule set "{same[0]}".')
+        old = next((x for x in existing if x.id == set_id), None)
+        replacing = rulesets.file_hash(self.config.sets_dir, set_id) is not None
+        diff = [f'{"Replace" if replacing else "Save"} rule set "{name}"', "New rules:" if replacing else "Rules:",
+                *self._set_rules_text(s.rules)]
+        if replacing:
+            diff += ["Old rules:", *(self._set_rules_text(old.rules) if old else
+                                     ["  (the saved file could not be read; it will be replaced)"])]
+        extra = {"config_fingerprint": rulesets.config_fingerprint(s.rules, self.config)}
+        if _base is not None:
+            extra["base_hash"] = _policy_hash(_base)
+        return self._set_proposal("save_set", f'{"Replace" if replacing else "Save"} rule set "{name}"', via, s,
+                                  diff, warnings, **extra)
+
+    def propose_set_save_live(self, set_id: str, name: str, via: str = "cli") -> dict:
+        """Propose saving the live allow rules, as they are now, as a set. Stale once they change."""
+        live = self.policy()
+        rules = [{k: v for k, v in asdict(r).items() if k not in ENGINE_FIELDS} for r in live.rules]
+        return self.propose_set_save(set_id, name, rules, via=via, _base=live)
+
+    def propose_set_delete(self, set_id: str, via: str = "cli") -> dict:
+        if set_id == rulesets.EMPTY_ID:
+            raise rulesets.SetError("the built-in set cannot be deleted")
+        with self._lock():
+            self._reload_config()
+        self._refuse_if_reset_unfinished()
+        s = rulesets.load(self.config.sets_dir, set_id, self.config)
+        diff = [f'Delete rule set "{s.name}"', "Its rules:", *self._set_rules_text(s.rules)]
+        return self._set_proposal("delete_set", f'Delete rule set "{s.name}"', via, s, diff, [])
+
+    def _set_proposal_problem(self, prop: dict) -> str | None:
+        """Why a set proposal can no longer be approved, or None. Reads only."""
+        if prop.get("kind") not in self.SET_KINDS:
+            return "this is not a rule set proposal"
+        if prop.get("applied") or prop.get("state", "waiting") != "waiting":
+            return "this proposal was already approved or discarded"
+        created = _parse(prop.get("created_at"))
+        if not created or _now() - created > PROPOSAL_TTL:
+            return "this proposal is more than 24 hours old; propose it again"
+        set_id = prop["set"]["id"]
+        if rulesets.file_hash(self.config.sets_dir, set_id) != prop.get("replaces_hash"):
+            return "the set was changed since this was proposed; propose it again"
+        if "base_hash" in prop and _policy_hash(self.policy()) != prop["base_hash"]:
+            return "the live rules changed since this was proposed; propose it again"
+        if prop["kind"] == "save_set":
+            rules = tuple(_rule_from_op(r) for r in prop["set"]["rules"])
+            if rulesets.config_fingerprint(rules, self.config) != prop.get("config_fingerprint"):
+                return ("config.yaml was edited since this was proposed, and that changes what these rules "
+                        "would do. The approval text may no longer be accurate; propose it again.")
+        return None
+
+    def approve_set_change(self, proposal_id: str, approved_by: str, origin: str = "human") -> dict:
+        """Carry out a save or delete a person approved. Returns the history entry."""
+        with self._lock():
+            if origin == "chat":
+                self._require_chat_permission()
+            self._reload_config()
+            self._refuse_if_reset_unfinished()
+            prop = self.store.load_proposal(proposal_id)
+            if prop.get("kind", "change") not in self.SET_KINDS:
+                raise EngineError("this proposal is a change to the rules; apply it with `fw-agent approve`")
+            try:
+                problem = self._set_proposal_problem(prop)
+            except (PolicyError, KeyError, TypeError) as e:
+                raise EngineError(f"this proposal can't be read ({e}); propose it again") from e
+            if problem:
+                raise EngineError(problem)
+            folder = self.config.sets_dir
+            saving = prop["kind"] == "save_set"
+            if saving:
+                rules = tuple(_rule_from_op(r) for r in prop["set"]["rules"])
+                after = apply_ops(self.policy(), [{"op": "replace_all", "rules": prop["set"]["rules"]}])
+                validate_policy(after, self.config)
+                self._check_compiles(after)
+                self._unstage(*self._prepare(after))  # nft -c and dnsmasq --test, as on apply
+                s = rulesets.RuleSet(id=prop["set"]["id"], name=prop["set"]["name"], rules=rules,
+                                     saved_at=now_iso(), saved_via=prop.get("via", ""),
+                                     config_fingerprint=rulesets.config_fingerprint(rules, self.config))
+            entry = {
+                "id": prop["id"], "time": now_iso(), "kind": prop["kind"], "summary": prop["summary"],
+                "command": "", "via": prop.get("via", ""), "approved_by": clean_text(approved_by, 60),
+                "diff": prop["diff"], "status": "saving" if saving else "deleting",
+                "set_id": prop["set"]["id"], "set_name": prop["set"]["name"],
+            }
+            self.store.append_history(entry)  # recorded before the file is touched (rule 11)
+            prop["applied"] = True
+            prop["state"] = "applied"
+            self.store.save_proposal(prop)
+            try:
+                if saving:
+                    rulesets.write(folder, s)
+                else:
+                    rulesets.remove(folder, prop["set"]["id"])
+            except Exception as e:
+                self.store.update_history(prop["id"], status="failed", error=str(e), failed_at=now_iso())
+                raise EngineError(f"the rule set file could not be {'written' if saving else 'deleted'}: {e}") from e
+            entry["status"] = "saved" if saving else "deleted"
+            self.store.update_history(prop["id"], status=entry["status"])
+        return entry
+
+    def rule_sets(self) -> dict:
+        """The saved sets, which one the live rules match (None: none) and files left out. Never raises."""
+        try:
+            sets, problems = rulesets.load_all(self.config.sets_dir, self.config)
+            current = rulesets.in_force(self.policy(), sets)
+        except Exception as e:  # status must never fail because of the sets folder
+            return {"sets": [], "in_force": None, "problems": [f"the rule sets could not be read ({e})"]}
+        return {"sets": [{"id": s.id, "name": s.name, "rules": [describe_rule(r, full=True) for r in s.rules]}
+                         for s in sets],
+                "in_force": current.id if current else None, "problems": problems}
 
     # ------------------------------------------------------------ apply
     def apply(self, proposal_id: str, approved_by: str, rollback: bool = True, origin: str = "human",
@@ -895,6 +1058,9 @@ class Engine:
             if pend:
                 raise EngineError(f"change {pend['id']} is still waiting for confirmation; confirm it or let it roll back first")
             prop = self.store.load_proposal(proposal_id)
+            if prop.get("kind", "change") != "change":
+                raise EngineError("this proposal saves or deletes a rule set; it is approved with "
+                                  "`fw-agent approve`, never applied as a change")
             if prop.get("applied") or prop.get("state", "waiting") != "waiting":
                 raise EngineError("this proposal was already applied or discarded")
             created = _parse(prop.get("created_at"))
@@ -1853,6 +2019,8 @@ class Engine:
         entry = self._entry(change_id)
         if not entry:
             raise EngineError(f"no change {change_id}")
+        if entry.get("kind") in self.SET_KINDS:
+            raise EngineError("saving or deleting a rule set can't be undone; save the set again instead")
         if entry["status"] != "confirmed":
             raise EngineError(f"that change is {entry['status'].replace('_', ' ')}, so there is nothing to undo")
         current = self.policy()
@@ -1920,6 +2088,7 @@ class Engine:
                      "fingerprint": self.certificate_fingerprint() if self.page_scheme() == "https" else None},
             "table_loaded": bool(set_sizes or counters) or self._table_loaded(),
             "proposals": self.open_proposals(),
+            "rule_sets": self.rule_sets(),
             "recent_blocks": self.recent_blocks(leases),
         }
 
