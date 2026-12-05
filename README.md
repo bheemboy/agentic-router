@@ -212,27 +212,61 @@ the settings just listed are enforced by the check. If the account is deleted or
 changes are refused and the message names the user number it was set up with: recreate the
 account with that number, or restart the gateway.
 
-How colleagues use it (they need the file `tunnel-key` and the gateway's address):
+#### Steps to give a colleague
+
+They need three things from you: the file `tunnel-key`, the gateway's address, and the address of
+the device on the LAN (plus their own login for that device, if it is an SSH server). The steps
+work on Linux, Mac, WSL and Windows PowerShell.
+
+One-time setup:
+
+1. Save `tunnel-key` in your `.ssh` folder (`~/.ssh/`, or `C:\Users\<you>\.ssh\` on Windows).
+2. Make it readable only by you. On Linux, Mac or WSL:
+   ```
+   chmod 600 ~/.ssh/tunnel-key
+   ```
+   On Windows, in a Command Prompt in the `.ssh` folder:
+   ```
+   icacls tunnel-key /inheritance:r /grant:r "%USERNAME%:R"
+   ```
+3. Add this to the file `config` in the same `.ssh` folder (create it if it isn't there), so the
+   tunnel key is used only for the gateway:
+   ```
+   Host gw-tunnel
+       HostName <gateway>
+       User admin
+       IdentityFile ~/.ssh/tunnel-key
+   ```
+
+To reach an SSH server on the LAN:
 
 ```
-ssh -i tunnel-key -N -L 13389:192.168.10.20:3389 admin@<gateway>
+ssh -J gw-tunnel user@192.168.10.30
 ```
 
-Then they point their remote desktop client at `localhost:13389`. Always use `-N`: without it the
-client closes at once, because the account has no shell. To reach an SSH server on the LAN, add an entry to
-`~/.ssh/config`, so the tunnel key is used only for the gateway:
-```
-Host gw-tunnel
-    HostName <gateway>
-    User admin
-    IdentityFile ~/path/to/tunnel-key
-```
-then run `ssh -J gw-tunnel user@192.168.10.30`. The final device is reached with the colleague's
-own login for that device, not the tunnel key.
+`-J` ("jump") goes through the gateway to the device: you end up at the device's command line, and
+the gateway only passes the traffic along. The first time, it asks you to accept two fingerprints
+(the gateway's, then the device's). The device is reached with your own login for it, not the
+tunnel key.
 
-On Windows, the key file must be readable only by the person using it: run
-`icacls tunnel-key /inheritance:r /grant:r "%USERNAME%:R"`. PuTTY needs the key converted to a
-`.ppk` file with PuTTYgen.
+To reach anything else (a remote desktop, a web page):
+
+```
+ssh -N -L 13389:192.168.10.20:3389 gw-tunnel
+```
+
+Leave that window open; it shows nothing while it works. Then point your remote desktop client at
+`localhost:13389`. `-L` opens a port on your own computer that leads to a device behind the
+gateway: `13389` is the port on your computer (any free number above 1024), `192.168.10.20` is the
+device, and `3389` is the port on that device. For a web page use, for example,
+`-L 8443:192.168.10.20:443` and browse to `https://localhost:8443`. `-N` means "no command line,
+just keep the tunnel open".
+
+- Always use `-J` or `-N -L`. A plain `ssh gw-tunnel` closes at once, because the account has no
+  shell.
+- Without the `config` entry, the same tunnel is
+  `ssh -i tunnel-key -N -L 13389:192.168.10.20:3389 admin@<gateway>`.
+- PuTTY needs the key converted to a `.ppk` file with PuTTYgen.
 
 Things to know:
 - **One key for everyone.** To take access away from one person, make a new key and give it to
