@@ -824,3 +824,9 @@ def test_status_lines_show_tunnels_and_problem():
     assert wan_admin_lines({"tunnel_account": None, "tunnel_problem": None}) == []
 
 
+
+
+def test_settings_tunnel_row_with_no_admin_record_is_not_in_force():
+    html = render_settings(tunnel_view(admin_in_force=False, admin_why_not="no_record"))
+    assert html.split("SSH tunnels for colleagues</dt><dd>", 1)[1].startswith("Not in force</dd>")
+    assert "can reach" not in html

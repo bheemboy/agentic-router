@@ -446,3 +446,31 @@ def test_readme_match_block_is_the_one_the_engine_suggests(tmp_path):
         eng.activate_initial()
     suggested = _match_block(str(err.value).splitlines())
     assert len(suggested) > 5 and _match_block(readme) == suggested
+
+
+# --- a failed first lookup must not leave the account unlimited (fail closed) -----------------
+
+def test_init_refuses_when_the_first_lookup_failed_and_the_second_works(tmp_path):
+    eng, _, _ = tunnel_engine(tmp_path)
+    real, calls = eng.sys.account_info, []
+
+    def flaky(name):
+        calls.append(name)
+        if len(calls) == 1:
+            raise EngineError("simulated hiccup")
+        return real(name)
+    eng.sys.account_info = flaky
+    with pytest.raises(EngineError, match="user number.*could not be looked up"):
+        eng.activate_initial()
+    assert not (eng.store.dir / "init-pending").exists() and not eng.is_activated()
+    assert not nft_loads(eng)
+
+
+def test_a_record_without_the_number_is_a_problem(tmp_path):
+    eng, _, _ = tunnel_gateway(tmp_path)
+    marker = eng.store.dir / "init-confirmed"
+    data = json.loads(marker.read_text())
+    data["admin"]["tunnel_uid"] = None                     # as an older bad init wrote it
+    marker.write_text(json.dumps(data))
+    assert "could not be looked up" in eng.status()["wan_admin"]["tunnel_problem"]
+    assert eng.page_state() == "attention"

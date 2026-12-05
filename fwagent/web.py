@@ -569,6 +569,8 @@ def render_settings(view: dict) -> str:
     tunnel = a.get("tunnel_account")
     if init_pending:
         tunnel_text = "Cannot say until the switch-on is confirmed"
+    elif tunnel and not off and not view.get("admin_in_force"):
+        tunnel_text = "Not in force"
     elif tunnel and not off:
         tunnel_text = f"The account {tunnel} can reach any device on the LAN, nothing else"
     else:

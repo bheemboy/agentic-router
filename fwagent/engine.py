@@ -481,6 +481,11 @@ class Engine:
                     f"of {PERSON_UID_MIN} or more (and not {NOBODY_UID}, which belongs to nobody)")
         if "sudo" in groups:
             return f"the account {name} is in the sudo group, so it could change the firewall itself"
+        if recorded is None:
+            # The rules name no number for it, so nothing limits the account (a failed first lookup
+            # at init, or a record written that way): fail closed, never "looks fine now".
+            return (f"the user number of the account {name} for SSH tunnels could not be looked up, "
+                    "so the firewall would not limit it")
         return None
 
     # What `sshd -T` must report for the account for SSH tunnels: local TCP forwarding, nothing else.
@@ -671,7 +676,8 @@ class Engine:
         """Why an account for SSH tunnels that changed since `fw-agent init` blocks changes, and the
         ways out. While a repair is due `init` refuses, so from `repair` only the ways that work then."""
         said = (f"the account {name} for SSH tunnels was deleted or recreated since fw-agent init, so the "
-                "firewall no longer limits it. ")
+                "firewall no longer limits it. ") if uid is not None else (
+                f"the account {name} for SSH tunnels is not the one the firewall limits. ")
         number = (f"Give it user number {uid} again (sudo usermod -u {uid} {name}, or sudo useradd -u {uid} {name} "
                   "if it is gone)") if uid is not None else "Recreate it"
         if repairing:
