@@ -164,7 +164,7 @@ a web page, another SSH server) without getting any access to the gateway. They 
 shared account on the gateway, and the firewall limits what that account can do:
 
 - It **can** open a tunnel to any device on the LAN, and nothing else.
-- It **cannot** reach the internet, the gateway itself (other than looking up names), or anything
+- It **cannot** reach the internet, the gateway itself (other than its name service), or anything
   that is not a device on the LAN. It has no shell and no way to run commands.
 - From a LAN device, the allow rules apply as usual: a tunnel does not skip them.
 
@@ -239,8 +239,12 @@ Things to know:
   everyone else.
 - **A tunnel login counts as a new SSH login** for `fw-agent confirm`, so it can satisfy the
   lockout test. The test shows that someone got in, not who.
-- **Names can be looked up.** The gateway's own name service (DNS) is allowed for this account, so
-  a tunnel can look up names. We accept that as a small leak: names can be looked up, nothing else.
+- **Use device addresses, not names.** The account may ask the name service (DNS) running on the
+  gateway itself, but the gateway looks names up through whatever `/etc/resolv.conf` lists. If that
+  is another server (for example your company's), the account can't reach it, so names don't work
+  in tunnels: write `-L 13389:192.168.10.20:3389`, not a device name. Names work only when
+  `/etc/resolv.conf` points at the gateway's own name service (its LAN address). Then the account can
+  look up any name through it; we accept that as a small leak: names, nothing else.
 - Status: `fw-agent status` and the Settings page show whether tunnels are on, and warn if the
   account or the SSH settings no longer match.
 
